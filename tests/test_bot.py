@@ -1,0 +1,78 @@
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from zoneinfo import ZoneInfo
+
+from bot import identity, register
+
+
+class BotTests(unittest.IsolatedAsyncioTestCase):
+    def setup_context(self, text, *, user_id=123, chat_type="private"):
+        message = SimpleNamespace(text=text, message_id=45, reply_text=AsyncMock())
+        update = SimpleNamespace(
+            effective_message=message,
+            effective_chat=SimpleNamespace(id=123, type=chat_type),
+            effective_user=SimpleNamespace(id=user_id),
+        )
+        store = Mock()
+        store.save.return_value = True
+        config = SimpleNamespace(
+            allowed_users=frozenset({123}), timezone=ZoneInfo("UTC"), spreadsheet_name="2026",
+        )
+        context = SimpleNamespace(application=SimpleNamespace(bot_data={
+            "config": config, "store": store, "write_lock": asyncio.Lock(),
+        }))
+        return update, context, store
+
+    async def test_authorized_message_saves_multiple_rows(self):
+        update, context, store = self.setup_context(
+            "gasto | Leche | Comida | 2 | 1000 | Banco\n"
+            "gasto | Pan | Comida | 1 | 2000 | Banco"
+        )
+        await register(update, context)
+        store.save.assert_called_once()
+        movements, key = store.save.call_args.args
+        self.assertEqual(len(movements), 2)
+        self.assertEqual(key, "123:45")
+        self.assertIn("Guardados 2", update.effective_message.reply_text.call_args.args[0])
+
+    async def test_invalid_message_does_not_save(self):
+        update, context, store = self.setup_context(
+            "gasto | Pan | Comida | 1 | 2000 | Banco\n"
+            "ingreso | Trabajo | Banco | -100 | -"
+        )
+        await register(update, context)
+        store.save.assert_not_called()
+        self.assertIn("Línea 2", update.effective_message.reply_text.call_args.args[0])
+
+    async def test_unauthorized_or_group_message_does_not_save(self):
+        for user_id, chat_type in [(456, "private"), (123, "group")]:
+            update, context, store = self.setup_context(
+                "ingreso | Trabajo | Banco | 500 | -", user_id=user_id, chat_type=chat_type,
+            )
+            await register(update, context)
+            store.save.assert_not_called()
+
+    async def test_identity_available_before_authorizing_user(self):
+        update, context, store = self.setup_context("/id", user_id=456)
+        await identity(update, context)
+        self.assertIn("456", update.effective_message.reply_text.call_args.args[0])
+        store.save.assert_not_called()
+
+    async def test_duplicate_response(self):
+        update, context, store = self.setup_context("ingreso | Trabajo | Banco | 500 | -")
+        store.save.return_value = False
+        await register(update, context)
+        self.assertIn("no se duplicó", update.effective_message.reply_text.call_args.args[0])
+
+    async def test_connection_error_does_not_claim_success(self):
+        update, context, store = self.setup_context("ingreso | Trabajo | Banco | 500 | -")
+        store.save.side_effect = RuntimeError("Connection lost")
+        with self.assertLogs("bot", level="ERROR"):
+            await register(update, context)
+        self.assertIn("No pude confirmar", update.effective_message.reply_text.call_args.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

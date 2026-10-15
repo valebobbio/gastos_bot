@@ -1,0 +1,126 @@
+"""Bot de Telegram: python3 bot.py."""
+
+import asyncio
+import logging
+from collections import Counter
+from datetime import datetime
+
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+
+from config import Config
+from messages import HELP_TEXT, InputError, parse_message
+from sheets import SheetLayoutError, SheetsStore
+
+logger = logging.getLogger(__name__)
+
+
+async def send_text(update: Update, text: str) -> None:
+    """Telegram admite como máximo 4096 caracteres por mensaje."""
+    if update.effective_message:
+        for start in range(0, len(text), 3500):
+            await update.effective_message.reply_text(text[start:start + 3500])
+
+
+def is_private(update: Update) -> bool:
+    return update.effective_chat is not None and update.effective_chat.type == "private"
+
+
+async def authorized(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    config = context.application.bot_data["config"]
+    if not is_private(update):
+        await send_text(update, "Usá el bot en un chat privado.")
+        return False
+    if update.effective_user is None or update.effective_user.id not in config.allowed_users:
+        await send_text(update, "No estás autorizado. Usá /id y agregá tu ID a TELEGRAM_ALLOWED_USER_IDS en .env; luego reiniciá el bot.")
+        return False
+    return True
+
+
+async def identity(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if is_private(update) and update.effective_user:
+        await send_text(update, f"Tu ID de Telegram: {update.effective_user.id}")
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await authorized(update, context):
+        await send_text(update, HELP_TEXT)
+
+
+async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await authorized(update, context):
+        return
+    message = update.effective_message
+    if not message or not message.text:
+        return
+    config = context.application.bot_data["config"]
+    try:
+        movements = parse_message(message.text, datetime.now(config.timezone).date())
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return
+    store = context.application.bot_data["store"]
+    key = f"{update.effective_chat.id}:{message.message_id}"
+    try:
+        async with context.application.bot_data["write_lock"]:
+            saved = await asyncio.to_thread(store.save, movements, key)
+    except Exception as exc:
+        # No registrar el mensaje financiero, tokens ni respuestas de Google.
+        logger.error("Error al guardar en Sheets (%s)", type(exc).__name__)
+        await send_text(update,
+            "No pude confirmar el guardado en Google Sheets. Revisá el documento antes de reenviar: "
+            "si hubo un corte de conexión, el mensaje podría haberse guardado."
+        )
+        return
+    if not saved:
+        await send_text(update, "Este mensaje ya estaba guardado; no se duplicó.")
+        return
+    counts = Counter(movement.sheet for movement in movements)
+    details = ", ".join(f"{sheet}: {count}" for sheet, count in counts.items())
+    await send_text(update, f"Guardados {len(movements)} movimientos en {config.spreadsheet_name}.\n{details}")
+
+
+async def unsupported(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await authorized(update, context):
+        await send_text(update, "Enviá los movimientos como texto. Consultá /ayuda para ver el formato.")
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.error("Error del bot (%s)", type(context.error).__name__)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # HTTPX puede imprimir URLs que incluyen el token de Telegram.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    try:
+        config = Config.load()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    try:
+        store = SheetsStore(config)
+    except SheetLayoutError as exc:
+        raise SystemExit(str(exc)) from None
+    except Exception as exc:
+        raise SystemExit(
+            f"No se pudo conectar a Google Sheets ({type(exc).__name__}). "
+            "Revisá las credenciales, las APIs habilitadas y el permiso de Editor sobre el documento."
+        ) from None
+    app = Application.builder().token(config.telegram_token).concurrent_updates(False).build()
+    app.bot_data.update(config=config, store=store, write_lock=asyncio.Lock())
+    app.add_handler(CommandHandler("id", identity))
+    app.add_handler(CommandHandler(["start", "help", "ayuda"], help_command))
+    # Los comandos de registro pasan por el mismo parser que el texto normal.
+    app.add_handler(CommandHandler(["gasto", "egreso", "ingreso", "deuda"], register))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, register))
+    app.add_handler(MessageHandler(filters.ALL, unsupported))
+    app.add_error_handler(on_error)
+    if not config.allowed_users:
+        logger.warning("No hay usuarios autorizados. Obtené tu ID con /id y completá .env.")
+    logger.info("Bot listo. Documento: %s", config.spreadsheet_name)
+    app.run_polling(allowed_updates=["message"], drop_pending_updates=False)
+
+
+if __name__ == "__main__":
+    main()

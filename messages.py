@@ -1,0 +1,178 @@
+"""Formato de entrada y validación. No depende de Telegram ni de Google."""
+
+import re
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+
+
+HELP_TEXT = """Registro de gastos, ingresos y deudas
+
+Cada línea es un movimiento. Separá los campos con |.
+Podés mezclar tipos en un mismo mensaje.
+
+Gasto:
+gasto | producto | tipo | cantidad | precio unitario | origen | fecha
+
+Ingreso:
+ingreso | origen | destino | total | comentario | fecha
+
+Deuda:
+deuda | acreedor | descripción | total | cuotas | cuotas pagadas | vencimiento | fecha
+
+Ejemplo (3 movimientos):
+gasto | Leche | Alimentos | 2 | 1500 | Efectivo
+gasto | Pan | Alimentos | 1 | 2500 | Efectivo
+ingreso | Trabajo | Banco | 850000 | Sueldo
+
+Ejemplo de deuda:
+deuda | Banco | Notebook | 600000 | 6 | 0 | 15/11/2026
+
+La fecha final es opcional; por defecto, hoy.
+Fechas: DD/MM/AAAA o AAAA-MM-DD; también hoy.
+Vencimiento: una fecha o - si no tiene.
+Importes: 1500, 1500,50 o 1.500,50. Punto solo: decimal (1500.50).
+Cantidad 0: se toma el precio unitario como total.
+Cuotas 0: deuda sin cuotas. Cuotas pagadas debe ser 0.
+Usá - para un comentario vacío.
+También podés usar /gasto, /ingreso o /deuda al inicio de una línea.
+
+/ayuda: este mensaje
+/id: tu ID para autorizarlo en .env
+
+Si una línea tiene errores, no se guarda ninguna.
+Registrar una deuda no genera un gasto automáticamente.
+"""
+
+HEADERS = {
+    "Egresos": ["Producto", "Tipo", "Fecha", "Cantidad", "Precio unitario", "Precio total", "Origen"],
+    "Ingresos": ["Origen", "Destino", "Fecha", "Comentario", "Total"],
+    "Deudas": ["Fecha", "Acreedor", "Descripción", "Total", "Cuotas", "Cuotas pagadas", "Monto cuota", "Pagado", "FechaLim", "Estado"],
+}
+
+
+class InputError(ValueError):
+    """Error de entrada que puede mostrarse al usuario."""
+
+
+@dataclass(frozen=True)
+class Movement:
+    sheet: str
+    # Se usan Decimal y date hasta serializar para Google Sheets.
+    values: tuple
+
+    def cells(self, row: int) -> list:
+        values = list(self.values)
+        if self.sheet == "Egresos":
+            values[5] = f"=IF(D{row}=0,E{row},D{row}*E{row})"
+        elif self.sheet == "Deudas":
+            values[6] = f"=IF(E{row}=0,D{row},D{row}/E{row})"
+            values[7] = f"=IF(E{row}=0,0,MIN(D{row},F{row}*G{row}))"
+            values[9] = (
+                f'=IF(H{row}>=D{row},"Pagada",'
+                f'IF(AND(ISNUMBER(I{row}),I{row}<TODAY()),"Vencida","Pendiente"))'
+            )
+        return values
+
+
+def number(text: str, label: str, *, allow_zero: bool = False) -> Decimal:
+    text = text.strip()
+    # Con coma: formato español, puntos de miles estrictamente agrupados.
+    if "," in text:
+        valid = re.fullmatch(r"(?:\d+|\d{1,3}(?:\.\d{3})+),\d{1,2}", text)
+        normalized = text.replace(".", "").replace(",", ".")
+    else:
+        valid = re.fullmatch(r"\d+(?:\.\d{1,2})?", text)
+        normalized = text
+    if not valid:
+        raise InputError(f"{label}: número inválido. Usá 1500, 1500,50 o 1.500,50.")
+    try:
+        result = Decimal(normalized)
+    except InvalidOperation as exc:
+        raise InputError(f"{label}: número inválido.") from exc
+    if result > Decimal("1000000000000") or result < 0 or (result == 0 and not allow_zero):
+        raise InputError(f"{label}: debe ser {'mayor o igual a' if allow_zero else 'mayor que'} 0 y no superar 1 billón.")
+    return result
+
+
+def integer(text: str, label: str) -> int:
+    if not re.fullmatch(r"\d{1,6}", text):
+        raise InputError(f"{label}: debe ser un entero entre 0 y 999999.")
+    return int(text)
+
+
+def parse_date(text: str, today: date) -> date:
+    if text.lower() == "hoy":
+        return today
+    for pattern, fmt in ((r"\d{2}/\d{2}/\d{4}", "%d/%m/%Y"), (r"\d{4}-\d{2}-\d{2}", "%Y-%m-%d")):
+        if re.fullmatch(pattern, text):
+            try:
+                value = datetime.strptime(text, fmt).date()
+                if value.year < 1900:
+                    break
+                return value
+            except ValueError:
+                break
+    raise InputError(f"Fecha inválida: {text}. Usá DD/MM/AAAA o AAAA-MM-DD (desde 1900).")
+
+
+def required(text: str, label: str) -> str:
+    if not text or text == "-":
+        raise InputError(f"{label}: no puede estar vacío.")
+    return text
+
+
+def parse_line(line: str, today: date) -> Movement:
+    parts = [part.strip() for part in line.split("|")]
+    kind = parts[0].lower().lstrip("/").split("@", 1)[0]
+    sizes = {"gasto": 6, "egreso": 6, "ingreso": 5, "deuda": 7}
+    if kind not in sizes:
+        raise InputError("El primer campo debe ser gasto, ingreso o deuda. Consultá /ayuda.")
+    expected = sizes[kind]
+    if len(parts) not in (expected, expected + 1):
+        raise InputError(f"{kind}: se esperan {expected - 1} campos después del tipo y, opcionalmente, la fecha. Consultá /ayuda.")
+    when = parse_date(parts[-1], today) if len(parts) == expected + 1 else today
+    fields = parts[1:expected]
+    if kind in ("gasto", "egreso"):
+        product, category, quantity, price, origin = fields
+        return Movement("Egresos", (
+            required(product, "Producto"), required(category, "Tipo"), when,
+            number(quantity, "Cantidad", allow_zero=True), number(price, "Precio unitario"),
+            None, required(origin, "Origen"),
+        ))
+    if kind == "ingreso":
+        origin, destination, total, comment = fields
+        return Movement("Ingresos", (
+            required(origin, "Origen"), required(destination, "Destino"), when,
+            "" if comment == "-" else comment, number(total, "Total"),
+        ))
+    creditor, description, total, installments, paid, due = fields
+    count = integer(installments, "Cuotas")
+    paid_count = integer(paid, "Cuotas pagadas")
+    if paid_count > count:
+        raise InputError("Cuotas pagadas no puede superar Cuotas.")
+    deadline = "" if due == "-" else parse_date(due, today)
+    if deadline and deadline < when:
+        raise InputError("El vencimiento no puede ser anterior a la fecha de la deuda.")
+    return Movement("Deudas", (
+        when, required(creditor, "Acreedor"), required(description, "Descripción"),
+        number(total, "Total"), count, paid_count, None, None, deadline, None,
+    ))
+
+
+def parse_message(text: str, today: date) -> list[Movement]:
+    lines = [(i, line.strip()) for i, line in enumerate(text.splitlines(), 1) if line.strip()]
+    if not lines:
+        raise InputError("Enviá al menos un movimiento. Consultá /ayuda.")
+    if len(lines) > 50:
+        raise InputError("El máximo es 50 movimientos por mensaje.")
+    movements = []
+    errors = []
+    for index, line in lines:
+        try:
+            movements.append(parse_line(line, today))
+        except InputError as exc:
+            errors.append(f"Línea {index}: {exc}")
+    if errors:
+        raise InputError("No se guardó ningún movimiento.\n" + "\n".join(errors))
+    return movements
