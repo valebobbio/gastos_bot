@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
 from bot import identity, register
+from messages import InputError, Movement
 
 
 class BotTests(unittest.IsolatedAsyncioTestCase):
@@ -72,6 +73,28 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("bot", level="ERROR"):
             await register(update, context)
         self.assertIn("No pude confirmar", update.effective_message.reply_text.call_args.args[0])
+
+    async def test_sheet_input_error_is_shown_to_user(self):
+        update, context, store = self.setup_context("gasto | Pan | Comida | 1 | 100 | itau")
+        store.save.side_effect = InputError("Origen inválido: 'itau'.")
+        await register(update, context)
+        self.assertEqual(update.effective_message.reply_text.call_args.args[0], "Origen inválido: 'itau'.")
+
+    async def test_resolved_origins_reported_in_confirmation(self):
+        update, context, store = self.setup_context(
+            "gasto | Pan | Comida | 1 | 100 | ita\n"
+            "gasto | Leche | Comida | 1 | 200 | mp"
+        )
+
+        def fake_save(movements, key):
+            movements[0] = Movement(movements[0].sheet, (*movements[0].values[:6], "Itaú"))
+            movements[1] = Movement(movements[1].sheet, (*movements[1].values[:6], "MercadoPago"))
+            return True
+
+        store.save.side_effect = fake_save
+        await register(update, context)
+        reply = update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Orígenes resueltos: ita → Itaú, mp → MercadoPago", reply)
 
 
 if __name__ == "__main__":

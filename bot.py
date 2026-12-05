@@ -61,9 +61,13 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     store = context.application.bot_data["store"]
     key = f"{update.effective_chat.id}:{message.message_id}"
+    original_origins = [movement.values[6] for movement in movements if movement.sheet == "Egresos"]
     try:
         async with context.application.bot_data["write_lock"]:
             saved = await asyncio.to_thread(store.save, movements, key)
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return
     except Exception as exc:
         # No registrar el mensaje financiero, tokens ni respuestas de Google.
         logger.error("Error al guardar en Sheets (%s)", type(exc).__name__)
@@ -77,7 +81,16 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     counts = Counter(movement.sheet for movement in movements)
     details = ", ".join(f"{sheet}: {count}" for sheet, count in counts.items())
-    await send_text(update, f"Guardados {len(movements)} movimientos en {config.spreadsheet_name}.\n{details}")
+    resolved_origins = [movement.values[6] for movement in movements if movement.sheet == "Egresos"]
+    changes = list(dict.fromkeys(
+        f"{before} → {after}"
+        for before, after in zip(original_origins, resolved_origins)
+        if before != after
+    ))
+    reply = f"Guardados {len(movements)} movimientos en {config.spreadsheet_name}.\n{details}"
+    if changes:
+        reply += "\nOrígenes resueltos: " + ", ".join(changes)
+    await send_text(update, reply)
 
 
 async def unsupported(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

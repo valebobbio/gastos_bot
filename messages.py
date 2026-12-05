@@ -32,7 +32,8 @@ La fecha final es opcional; por defecto, hoy.
 Fechas: DD/MM/AAAA o AAAA-MM-DD; también hoy.
 Vencimiento: una fecha o - si no tiene.
 Importes: 1500, 1500,50 o 1.500,50. Punto solo: decimal (1500.50).
-Cantidad 0: se toma el precio unitario como total.
+Cantidad 0, vacía o -: se toma el precio unitario como total.
+Origen en gasto: si queda vacío o con -, usa Itaú por defecto.
 Cuotas 0: deuda sin cuotas. Cuotas pagadas debe ser 0.
 Usá - para un comentario vacío.
 También podés usar /gasto, /ingreso o /deuda al inicio de una línea.
@@ -49,6 +50,7 @@ HEADERS = {
     "Ingresos": ["Origen", "Destino", "Fecha", "Comentario", "Total"],
     "Deudas": ["Fecha", "Acreedor", "Descripción", "Total", "Cuotas", "Cuotas pagadas", "Monto cuota", "Pagado", "FechaLim", "Estado"],
 }
+DEFAULT_EXPENSE_ORIGIN = "Itaú"
 
 
 class InputError(ValueError):
@@ -64,13 +66,13 @@ class Movement:
     def cells(self, row: int) -> list:
         values = list(self.values)
         if self.sheet == "Egresos":
-            values[5] = f"=IF(D{row}=0,E{row},D{row}*E{row})"
+            values[5] = f"=IF(D{row}=0;E{row};D{row}*E{row})"
         elif self.sheet == "Deudas":
-            values[6] = f"=IF(E{row}=0,D{row},D{row}/E{row})"
-            values[7] = f"=IF(E{row}=0,0,MIN(D{row},F{row}*G{row}))"
+            values[6] = f"=IF(E{row}=0;D{row};D{row}/E{row})"
+            values[7] = f"=IF(E{row}=0;0;MIN(D{row};F{row}*G{row}))"
             values[9] = (
-                f'=IF(H{row}>=D{row},"Pagada",'
-                f'IF(AND(ISNUMBER(I{row}),I{row}<TODAY()),"Vencida","Pendiente"))'
+                f'=IF(H{row}>=D{row};"Pagada",'
+                f'IF(AND(ISNUMBER(I{row});I{row}<TODAY());"Vencida";"Pendiente"))'
             )
         return values
 
@@ -137,8 +139,9 @@ def parse_line(line: str, today: date) -> Movement:
         product, category, quantity, price, origin = fields
         return Movement("Egresos", (
             required(product, "Producto"), required(category, "Tipo"), when,
-            number(quantity, "Cantidad", allow_zero=True), number(price, "Precio unitario"),
-            None, required(origin, "Origen"),
+            None if not quantity or quantity == "-" else number(quantity, "Cantidad", allow_zero=True),
+            number(price, "Precio unitario"),
+            None, DEFAULT_EXPENSE_ORIGIN if not origin or origin == "-" else origin,
         ))
     if kind == "ingreso":
         origin, destination, total, comment = fields

@@ -81,6 +81,25 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(item.values[2], TODAY)
         self.assertEqual(item.values[3], Decimal("1.5"))
 
+    def test_default_expense_origin(self):
+        items = parse_message(
+            "gasto | Pan | Comida | 1 | 100 | \n"
+            "gasto | Leche | Comida | 2 | 150 | -\n"
+            "gasto | Café | Comida | 1 | 200 | | 01/10/2026\n"
+            "gasto | Agua | Comida | 1 | 50 | Brou/Ahorro",
+            TODAY,
+        )
+        self.assertEqual([item.values[6] for item in items], ["Itaú", "Itaú", "Itaú", "Brou/Ahorro"])
+        self.assertEqual(items[2].values[2], date(2026, 10, 1))
+
+    def test_empty_expense_quantity(self):
+        items = parse_message(
+            "gasto | Pan | Comida |  | 100 | Itaú\n"
+            "gasto | Leche | Comida | - | 150 | Itaú",
+            TODAY,
+        )
+        self.assertEqual([item.values[3] for item in items], [None, None])
+
 
 if __name__ == "__main__":
     unittest.main()

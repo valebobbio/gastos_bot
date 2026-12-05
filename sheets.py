@@ -2,12 +2,15 @@
 
 from datetime import date
 from decimal import Decimal
+from difflib import SequenceMatcher
+import re
+import unicodedata
 
 import gspread
 from google.oauth2.service_account import Credentials
 
 from config import Config
-from messages import HEADERS, Movement
+from messages import DEFAULT_EXPENSE_ORIGIN, HEADERS, InputError, Movement
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -23,6 +26,114 @@ class SheetLayoutError(ValueError):
 
 def quote_sheet(name: str) -> str:
     return "'" + name.replace("'", "''") + "'"
+
+
+def _normalize_text(text: str) -> str:
+    decomposed = unicodedata.normalize("NFD", text.strip())
+    without_accents = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return without_accents.lower()
+
+
+def _tokenize(text: str) -> list[str]:
+    split_camel = re.sub(r"(?<=[a-zñáéíóúü])(?=[A-ZÑÁÉÍÓÚÜ])", " ", text)
+    return re.findall(r"[a-z0-9]+", _normalize_text(split_camel))
+
+
+def resolve_origin(raw: str, options: list[str]) -> str:
+    """Resuelve un origen al nombre exacto de la lista de validación."""
+    if raw in options:
+        return raw
+    query = _normalize_text(raw)
+    q_tokens = _tokenize(raw)
+    q_compact = "".join(q_tokens)
+    if not q_compact:
+        raise InputError(f"Origen inválido: {raw!r}. Opciones: {', '.join(options)}.")
+
+    indexed = [
+        (opt, _normalize_text(opt), _tokenize(opt), "".join(_tokenize(opt)))
+        for opt in options
+    ]
+
+    # 1. Coincidencia exacta normalizada (sin tildes, mayúsculas ni separadores).
+    exact = [opt for opt, norm, _, compact in indexed if norm == query or compact == q_compact]
+    if len(exact) == 1:
+        return exact[0]
+
+    # 2. Siglas / iniciales (ej. mp -> MercadoPago, bsb -> Brou/Semanal-Beca).
+    if len(q_compact) >= 2:
+        acronyms = [
+            opt for opt, _, tokens, _ in indexed
+            if tokens and "".join(token[0] for token in tokens) == q_compact
+        ]
+        if len(acronyms) == 1:
+            return acronyms[0]
+        if len(acronyms) > 1:
+            raise InputError(f"Origen ambiguo: {raw!r}. Coincide con: {', '.join(acronyms)}.")
+
+    # 3. Prefijo único del nombre completo (ej. ita -> Itaú, cred -> Cred-Itaú).
+    prefixes = [
+        opt for opt, norm, _, compact in indexed
+        if norm.startswith(query) or compact.startswith(q_compact)
+    ]
+    if len(prefixes) == 1:
+        return prefixes[0]
+
+    # 4. Coincidencia por palabras/tokens (ej. semanal -> Brou/Semanal-Beca, beca -> Brou/Beca).
+    for matcher in (
+        lambda qt, tokens: qt in tokens,
+        lambda qt, tokens: len(qt) >= 2 and any(token.startswith(qt) for token in tokens),
+    ):
+        matches = [
+            (opt, len(tokens)) for opt, _, tokens, _ in indexed
+            if all(matcher(qt, tokens) for qt in q_tokens)
+        ]
+        if len(matches) == 1:
+            return matches[0][0]
+        if len(matches) > 1:
+            min_len = min(length for _, length in matches)
+            shortest = [opt for opt, length in matches if length == min_len]
+            if len(shortest) == 1:
+                return shortest[0]
+            candidates = ", ".join(opt for opt, _ in matches)
+            raise InputError(f"Origen ambiguo: {raw!r}. Coincide con: {candidates}.")
+
+    # 5. Similitud difusa para pequeños errores de tipeo (ej. efectibo -> Efectivo).
+    scored = []
+    for opt, _, tokens, compact in indexed:
+        score = max(
+            SequenceMatcher(None, q_compact, compact).ratio(),
+            max((SequenceMatcher(None, q_compact, token).ratio() for token in tokens), default=0.0),
+        )
+        scored.append((score, opt))
+    scored.sort(reverse=True)
+    best_score, best_opt = scored[0]
+    if best_score >= 0.75:
+        if len(scored) == 1 or best_score - scored[1][0] >= 0.1:
+            return best_opt
+        close = ", ".join(opt for score, opt in scored if best_score - score < 0.1)
+        raise InputError(f"Origen ambiguo: {raw!r}. Coincide con: {close}.")
+
+    raise InputError(
+        f"Origen inválido: {raw!r}. Opciones: {', '.join(options)} "
+        f"(o dejalo vacío para usar {DEFAULT_EXPENSE_ORIGIN})."
+    )
+
+
+def dropdown_options(metadata: dict) -> list[str] | None:
+    """Extrae las opciones de una regla ONE_OF_LIST desde metadata de una celda."""
+    for sheet in metadata.get("sheets", []):
+        for grid in sheet.get("data", []):
+            for row in grid.get("rowData", []):
+                for cell in row.get("values", []):
+                    condition = cell.get("dataValidation", {}).get("condition", {})
+                    if condition.get("type") == "ONE_OF_LIST":
+                        values = [
+                            item["userEnteredValue"]
+                            for item in condition.get("values", [])
+                            if "userEnteredValue" in item
+                        ]
+                        return values or None
+    return None
 
 
 def next_data_row(rows: list[list]) -> int:
@@ -52,6 +163,35 @@ def cell_data(value, *, formula: bool = False) -> dict:
         }
     # stringValue evita interpretar productos/comentarios que comiencen con =.
     return {"userEnteredValue": {"stringValue": "" if value is None else str(value)}}
+
+
+def row_update_requests(sheet_id: int, start_row: int, rows: list[list[dict | None]]) -> list[dict]:
+    """Genera updateCells omitiendo las celdas None para no escribirlas."""
+    if all(cell is not None for row in rows for cell in row):
+        return [{"updateCells": {
+            "start": {"sheetId": sheet_id, "rowIndex": start_row - 1, "columnIndex": 0},
+            "rows": [{"values": row} for row in rows],
+            "fields": "userEnteredValue,userEnteredFormat.numberFormat",
+        }}]
+    requests = []
+    for offset, row in enumerate(rows):
+        row_index = start_row - 1 + offset
+        col = 0
+        while col < len(row):
+            if row[col] is None:
+                col += 1
+                continue
+            start_col = col
+            chunk = []
+            while col < len(row) and row[col] is not None:
+                chunk.append(row[col])
+                col += 1
+            requests.append({"updateCells": {
+                "start": {"sheetId": sheet_id, "rowIndex": row_index, "columnIndex": start_col},
+                "rows": [{"values": chunk}],
+                "fields": "userEnteredValue,userEnteredFormat.numberFormat",
+            }})
+    return requests
 
 
 class SheetsStore:
@@ -106,12 +246,27 @@ class SheetsStore:
         ]})
         self.sheets[LOG_SHEET] = self.book.worksheet(LOG_SHEET)
 
+    def _expense_origins(self) -> list[str] | None:
+        metadata = self.book.fetch_sheet_metadata(params={
+            "ranges": [f"{quote_sheet('Egresos')}!G2"],
+            "fields": "sheets.data.rowData.values.dataValidation",
+        })
+        return dropdown_options(metadata)
+
     def save(self, movements: list[Movement], message_key: str) -> bool:
         """Guarda todo o nada. False si ese mensaje ya había sido guardado.
 
         Ejecutar secuencialmente: un único proceso del bot por documento.
         """
         names = list(dict.fromkeys(movement.sheet for movement in movements)) + [LOG_SHEET]
+        if "Egresos" in names:
+            allowed_origins = self._expense_origins()
+            if allowed_origins:
+                for index, movement in enumerate(movements):
+                    if movement.sheet == "Egresos":
+                        resolved = resolve_origin(movement.values[6], allowed_origins)
+                        if resolved != movement.values[6]:
+                            movements[index] = Movement(movement.sheet, (*movement.values[:6], resolved))
         ranges = [
             f"{quote_sheet(name)}!A:{chr(64 + (len(HEADERS[name]) if name in HEADERS else 2))}"
             for name in names
@@ -134,9 +289,12 @@ class SheetsStore:
         for movement in movements:
             row_number = starts[movement.sheet] + len(grouped[movement.sheet])
             formulas = {5} if movement.sheet == "Egresos" else {6, 7, 9} if movement.sheet == "Deudas" else set()
-            cells = [cell_data(value, formula=i in formulas) for i, value in enumerate(movement.cells(row_number))]
-            grouped[movement.sheet].append({"values": cells})
-        grouped[LOG_SHEET].append({"values": [cell_data(message_key), cell_data(len(movements))]})
+            cells = [
+                None if value is None and i not in formulas else cell_data(value, formula=i in formulas)
+                for i, value in enumerate(movement.cells(row_number))
+            ]
+            grouped[movement.sheet].append(cells)
+        grouped[LOG_SHEET].append([cell_data(message_key), cell_data(len(movements))])
         requests = []
         for name, rows in grouped.items():
             sheet = self.sheets[name]
@@ -146,11 +304,21 @@ class SheetsStore:
                     "properties": {"sheetId": sheet.id, "gridProperties": {"rowCount": last_row + 100}},
                     "fields": "gridProperties.rowCount",
                 }})
-            requests.append({"updateCells": {
-                "start": {"sheetId": sheet.id, "rowIndex": starts[name] - 1, "columnIndex": 0},
-                "rows": rows,
-                "fields": "userEnteredValue,userEnteredFormat.numberFormat",
-            }})
+            if name in HEADERS and last_row > 2:
+                requests.append({"copyPaste": {
+                    "source": {
+                        "sheetId": sheet.id,
+                        "startRowIndex": 1, "endRowIndex": 2,
+                        "startColumnIndex": 0, "endColumnIndex": len(HEADERS[name]),
+                    },
+                    "destination": {
+                        "sheetId": sheet.id,
+                        "startRowIndex": max(2, starts[name] - 1), "endRowIndex": last_row,
+                        "startColumnIndex": 0, "endColumnIndex": len(HEADERS[name]),
+                    },
+                    "pasteType": "PASTE_DATA_VALIDATION",
+                }})
+            requests.extend(row_update_requests(sheet.id, starts[name], rows))
         # batchUpdate es atómico incluso si el mensaje mezcla hojas.
         # El registro de Telegram se guarda en la misma transacción.
         self.book.batch_update({"requests": requests})

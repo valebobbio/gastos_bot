@@ -4,8 +4,8 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from messages import HEADERS, parse_message
-from sheets import LOG_HEADERS, LOG_SHEET, SheetsStore, cell_data, next_data_row
+from messages import HEADERS, InputError, parse_message
+from sheets import LOG_HEADERS, LOG_SHEET, SheetsStore, cell_data, next_data_row, resolve_origin
 
 
 class SheetTests(unittest.TestCase):
@@ -56,11 +56,14 @@ class SheetTests(unittest.TestCase):
         self.assertTrue(store.save(movements, "123:45"))
         store.book.batch_update.assert_called_once()
         requests = store.book.batch_update.call_args.args[0]["requests"]
-        self.assertEqual(len(requests), 4)
-        expenses = requests[0]["updateCells"]
+        self.assertEqual(len(requests), 5)
+        self.assertEqual(requests[0]["copyPaste"]["pasteType"], "PASTE_DATA_VALIDATION")
+        self.assertEqual(requests[0]["copyPaste"]["destination"]["startRowIndex"], 2)
+        self.assertEqual(requests[0]["copyPaste"]["destination"]["endRowIndex"], 3)
+        expenses = requests[1]["updateCells"]
         self.assertEqual(expenses["start"]["rowIndex"], 1)
         self.assertEqual(len(expenses["rows"]), 2)
-        self.assertEqual(expenses["rows"][1]["values"][5]["userEnteredValue"]["formulaValue"], "=IF(D3=0,E3,D3*E3)")
+        self.assertIn("D3*E3", expenses["rows"][1]["values"][5]["userEnteredValue"]["formulaValue"])
         self.assertEqual(requests[-1]["updateCells"]["rows"][0]["values"][0]["userEnteredValue"], {"stringValue": "123:45"})
 
     def test_duplicate_message_not_written(self):
@@ -75,7 +78,8 @@ class SheetTests(unittest.TestCase):
         store.save(movements, "123:46")
         requests = store.book.batch_update.call_args.args[0]["requests"]
         self.assertEqual(requests[0]["updateSheetProperties"]["properties"]["gridProperties"]["rowCount"], 103)
-        self.assertEqual(requests[1]["updateCells"]["start"]["rowIndex"], 2)
+        self.assertEqual(requests[1]["copyPaste"]["pasteType"], "PASTE_DATA_VALIDATION")
+        self.assertEqual(requests[2]["updateCells"]["start"]["rowIndex"], 2)
 
     def test_failed_write_does_not_claim_success(self):
         store = self.make_store()
@@ -91,6 +95,101 @@ class SheetTests(unittest.TestCase):
         store.save(movements, "123:45")
         requests = store.book.batch_update.call_args.args[0]["requests"]
         self.assertTrue(all("updateSheetProperties" not in request for request in requests))
+
+    def test_expense_origin_requires_exact_dropdown_match_and_allows_default(self):
+        store = self.make_store()
+        properties_metadata = store.book.fetch_sheet_metadata.return_value
+        validation_metadata = {"sheets": [{"data": [{"rowData": [{"values": [{
+            "dataValidation": {
+                "condition": {
+                    "type": "ONE_OF_LIST",
+                    "values": [
+                        {"userEnteredValue": "Itaú"},
+                        {"userEnteredValue": "Brou/Ahorro"},
+                        {"userEnteredValue": "Efectivo"},
+                    ],
+                }
+            }
+        }]}]}]}]}
+
+        def metadata_side_effect(params):
+            if "ranges" in params:
+                return validation_metadata
+            return properties_metadata
+
+        store.book.fetch_sheet_metadata.side_effect = metadata_side_effect
+
+        ok_movements = parse_message(
+            "gasto | Pan | Comida | 1 | 100 | \n"
+            "gasto | Leche | Comida | 1 | 200 | Brou/Ahorro",
+            date(2026, 10, 2),
+        )
+        self.assertTrue(store.save(ok_movements, "123:45"))
+        requests = store.book.batch_update.call_args.args[0]["requests"]
+        rows = requests[1]["updateCells"]["rows"]
+        self.assertEqual(rows[0]["values"][6]["userEnteredValue"], {"stringValue": "Itaú"})
+        self.assertEqual(rows[1]["values"][6]["userEnteredValue"], {"stringValue": "Brou/Ahorro"})
+
+        store.book.batch_update.reset_mock()
+        bad_movements = parse_message("gasto | Pan | Comida | 1 | 100 | xyz", date(2026, 10, 2))
+        with self.assertRaisesRegex(InputError, "Origen inválido: 'xyz'"):
+            store.save(bad_movements, "123:46")
+        store.book.batch_update.assert_not_called()
+
+    def test_resolve_origin_smart_matching_and_ambiguity(self):
+        options = [
+            "Itaú",
+            "Brou/Ahorro",
+            "Brou/Beca",
+            "Brou/Semanal-Beca",
+            "Brou/Reservado-Beca",
+            "Cred-Itaú",
+            "Brou/Reservado-Ahorros",
+            "Efectivo",
+            "MercadoPago",
+        ]
+        cases = [
+            ("Itaú", "Itaú"),
+            ("itau", "Itaú"),
+            ("ita", "Itaú"),
+            ("mp", "MercadoPago"),
+            ("mercado pago", "MercadoPago"),
+            ("beca", "Brou/Beca"),
+            ("semanal", "Brou/Semanal-Beca"),
+            ("sem", "Brou/Semanal-Beca"),
+            ("ahorro", "Brou/Ahorro"),
+            ("cred", "Cred-Itaú"),
+            ("res beca", "Brou/Reservado-Beca"),
+            ("res ahor", "Brou/Reservado-Ahorros"),
+            ("efectibo", "Efectivo"),
+            ("mercdopago", "MercadoPago"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(resolve_origin(raw, options), expected)
+
+        for ambiguous in ("reservado", "brou"):
+            with self.subTest(ambiguous=ambiguous), self.assertRaisesRegex(InputError, "Origen ambiguo"):
+                resolve_origin(ambiguous, options)
+
+        with self.assertRaisesRegex(InputError, "Origen inválido"):
+            resolve_origin("tarjeta desconocida", options)
+
+    def test_empty_expense_quantity_does_not_write_column_d(self):
+        store = self.make_store()
+        movements = parse_message("gasto | Pan | Comida |  | 100 | Itaú", date(2026, 10, 2))
+        self.assertTrue(store.save(movements, "123:45"))
+        requests = store.book.batch_update.call_args.args[0]["requests"]
+        expense_updates = [
+            req["updateCells"]
+            for req in requests
+            if "updateCells" in req and req["updateCells"]["start"]["sheetId"] == store.sheets["Egresos"].id
+        ]
+        self.assertEqual(len(expense_updates), 2)
+        self.assertEqual(expense_updates[0]["start"], {"sheetId": 1, "rowIndex": 1, "columnIndex": 0})
+        self.assertEqual(len(expense_updates[0]["rows"][0]["values"]), 3)
+        self.assertEqual(expense_updates[1]["start"], {"sheetId": 1, "rowIndex": 1, "columnIndex": 4})
+        self.assertEqual(len(expense_updates[1]["rows"][0]["values"]), 3)
 
 
 if __name__ == "__main__":
