@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from messages import HEADERS, InputError, parse_message
-from sheets import LOG_HEADERS, LOG_SHEET, SheetsStore, cell_data, next_data_row, resolve_origin
+from sheets import LOG_HEADERS, LOG_SHEET, SheetsStore, cell_data, next_data_row, resolve_origin, suggest_shortcuts
 
 
 class SheetTests(unittest.TestCase):
@@ -174,6 +174,29 @@ class SheetTests(unittest.TestCase):
 
         with self.assertRaisesRegex(InputError, "Origen inválido"):
             resolve_origin("tarjeta desconocida", options)
+
+    def test_suggest_shortcuts_all_resolve_cleanly(self):
+        options = [
+            "Itaú",
+            "Brou/Ahorro",
+            "Brou/Beca",
+            "Brou/Semanal-Beca",
+            "Brou/Reservado-Beca",
+            "Cred-Itaú",
+            "Brou/Reservado-Ahorros",
+            "Efectivo",
+            "MercadoPago",
+        ]
+        for option in options:
+            shortcuts = suggest_shortcuts(option, options)
+            self.assertTrue(shortcuts, f"Sin atajos sugeridos para {option}")
+            for shortcut in shortcuts:
+                with self.subTest(option=option, shortcut=shortcut):
+                    self.assertEqual(resolve_origin(shortcut, options), option)
+        self.assertIn("mp", suggest_shortcuts("MercadoPago", options))
+        self.assertIn("ita", suggest_shortcuts("Itaú", options))
+        self.assertIn("semanal", suggest_shortcuts("Brou/Semanal-Beca", options))
+        self.assertIn("beca", suggest_shortcuts("Brou/Beca", options))
 
     def test_empty_expense_quantity_does_not_write_column_d(self):
         store = self.make_store()

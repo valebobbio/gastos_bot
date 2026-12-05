@@ -119,6 +119,54 @@ def resolve_origin(raw: str, options: list[str]) -> str:
     )
 
 
+def _resolves_to(candidate: str, option: str, options: list[str]) -> bool:
+    try:
+        return resolve_origin(candidate, options) == option
+    except InputError:
+        return False
+
+
+def suggest_shortcuts(option: str, options: list[str]) -> list[str]:
+    """Sugiere hasta 2 abreviaciones cortas válidas para una opción."""
+    tokens = _tokenize(option)
+    norm = _normalize_text(option)
+    suggestions = []
+
+    def add_if_valid(candidate: str) -> None:
+        if (
+            candidate
+            and candidate != norm
+            and candidate not in suggestions
+            and _resolves_to(candidate, option, options)
+        ):
+            suggestions.append(candidate)
+
+    if len(tokens) >= 2:
+        add_if_valid("".join(token[0] for token in tokens))
+
+    option_tokens = [_tokenize(opt) for opt in options]
+    ranked_tokens = sorted(
+        enumerate(tokens),
+        key=lambda item: (sum(item[1] in toks for toks in option_tokens), len(item[1]), -item[0]),
+    )
+    for _, token in ranked_tokens:
+        if len(token) < len(norm) and _resolves_to(token, option, options):
+            add_if_valid(token)
+            break
+
+    if len(suggestions) < 2 and not any(len(s) >= 3 and s in norm for s in suggestions):
+        for size in range(3, min(7, len(norm))):
+            prefix = norm[:size]
+            if prefix[-1].isalnum() and _resolves_to(prefix, option, options):
+                add_if_valid(prefix)
+                break
+
+    if len(suggestions) < 2 and len(tokens) >= 3:
+        add_if_valid(f"{tokens[-2][:3]} {tokens[-1]}")
+
+    return suggestions[:2]
+
+
 def dropdown_options(metadata: dict) -> list[str] | None:
     """Extrae las opciones de una regla ONE_OF_LIST desde metadata de una celda."""
     for sheet in metadata.get("sheets", []):
@@ -246,7 +294,7 @@ class SheetsStore:
         ]})
         self.sheets[LOG_SHEET] = self.book.worksheet(LOG_SHEET)
 
-    def _expense_origins(self) -> list[str] | None:
+    def expense_origins(self) -> list[str] | None:
         metadata = self.book.fetch_sheet_metadata(params={
             "ranges": [f"{quote_sheet('Egresos')}!G2"],
             "fields": "sheets.data.rowData.values.dataValidation",
@@ -260,7 +308,7 @@ class SheetsStore:
         """
         names = list(dict.fromkeys(movement.sheet for movement in movements)) + [LOG_SHEET]
         if "Egresos" in names:
-            allowed_origins = self._expense_origins()
+            allowed_origins = self.expense_origins()
             if allowed_origins:
                 for index, movement in enumerate(movements):
                     if movement.sheet == "Egresos":

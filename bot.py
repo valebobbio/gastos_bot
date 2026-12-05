@@ -9,8 +9,8 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from config import Config
-from messages import HELP_TEXT, InputError, parse_message
-from sheets import SheetLayoutError, SheetsStore
+from messages import DEFAULT_EXPENSE_ORIGIN, HELP_TEXT, InputError, parse_message
+from sheets import SheetLayoutError, SheetsStore, suggest_shortcuts
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,31 @@ async def identity(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await authorized(update, context):
         await send_text(update, HELP_TEXT)
+
+
+async def accounts_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await authorized(update, context):
+        return
+    store = context.application.bot_data["store"]
+    try:
+        origins = await asyncio.to_thread(store.expense_origins)
+    except Exception as exc:
+        logger.error("Error al leer cuentas en Sheets (%s)", type(exc).__name__)
+        await send_text(update, "No pude leer las cuentas desde Google Sheets.")
+        return
+    if not origins:
+        await send_text(update, "No encontré una lista desplegable de cuentas en Origen (Egresos!G2).")
+        return
+    lines = ["Cuentas disponibles para Origen (Egresos):"]
+    for origin in origins:
+        shortcuts = suggest_shortcuts(origin, origins)
+        suffix = " (por defecto)" if origin == DEFAULT_EXPENSE_ORIGIN else ""
+        if shortcuts:
+            lines.append(f"- {origin}{suffix} → {', '.join(shortcuts)}")
+        else:
+            lines.append(f"- {origin}{suffix}")
+    lines.append(f"\nSi dejás Origen vacío o con -, se usa {DEFAULT_EXPENSE_ORIGIN}.")
+    await send_text(update, "\n".join(lines))
 
 
 async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -124,6 +149,7 @@ def main() -> None:
     app.bot_data.update(config=config, store=store, write_lock=asyncio.Lock())
     app.add_handler(CommandHandler("id", identity))
     app.add_handler(CommandHandler(["start", "help", "ayuda"], help_command))
+    app.add_handler(CommandHandler("cuentas", accounts_command))
     # Los comandos de registro pasan por el mismo parser que el texto normal.
     app.add_handler(CommandHandler(["gasto", "egreso", "ingreso", "deuda"], register))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, register))

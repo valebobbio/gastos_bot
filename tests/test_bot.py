@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
-from bot import identity, register
+from bot import accounts_command, identity, register
 from messages import InputError, Movement
 
 
@@ -95,6 +95,23 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await register(update, context)
         reply = update.effective_message.reply_text.call_args.args[0]
         self.assertIn("Orígenes resueltos: ita → Itaú, mp → MercadoPago", reply)
+
+    async def test_accounts_command_lists_origins_and_shortcuts(self):
+        update, context, store = self.setup_context("/cuentas")
+        store.expense_origins.return_value = ["Itaú", "MercadoPago", "Brou/Beca", "Brou/Semanal-Beca"]
+        await accounts_command(update, context)
+        reply = update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Itaú (por defecto) → ita", reply)
+        self.assertIn("MercadoPago → mp", reply)
+        self.assertIn("Brou/Beca → bb, beca", reply)
+        self.assertIn("Brou/Semanal-Beca → bsb, semanal", reply)
+
+    async def test_accounts_command_when_no_validation_list(self):
+        update, context, store = self.setup_context("/cuentas")
+        store.expense_origins.return_value = None
+        await accounts_command(update, context)
+        reply = update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("No encontré una lista desplegable", reply)
 
 
 if __name__ == "__main__":

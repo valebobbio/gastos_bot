@@ -39,6 +39,7 @@ Usá - para un comentario vacío.
 También podés usar /gasto, /ingreso o /deuda al inicio de una línea.
 
 /ayuda: este mensaje
+/cuentas: cuentas disponibles para Origen en gastos y sus abreviaciones
 /id: tu ID para autorizarlo en .env
 
 Si una línea tiene errores, no se guarda ninguna.
