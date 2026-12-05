@@ -83,18 +83,18 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_resolved_origins_reported_in_confirmation(self):
         update, context, store = self.setup_context(
             "gasto | Pan | Comida | 1 | 100 | ita\n"
-            "gasto | Leche | Comida | 1 | 200 | mp"
+            "ingreso | Venta | mp | 200 | -"
         )
 
         def fake_save(movements, key):
             movements[0] = Movement(movements[0].sheet, (*movements[0].values[:6], "Itaú"))
-            movements[1] = Movement(movements[1].sheet, (*movements[1].values[:6], "MercadoPago"))
+            movements[1] = Movement(movements[1].sheet, (movements[1].values[0], "MercadoPago", *movements[1].values[2:]))
             return True
 
         store.save.side_effect = fake_save
         await register(update, context)
         reply = update.effective_message.reply_text.call_args.args[0]
-        self.assertIn("Orígenes resueltos: ita → Itaú, mp → MercadoPago", reply)
+        self.assertIn("Cuentas resueltas: ita → Itaú, mp → MercadoPago", reply)
 
     async def test_accounts_command_lists_origins_and_shortcuts(self):
         update, context, store = self.setup_context("/cuentas")

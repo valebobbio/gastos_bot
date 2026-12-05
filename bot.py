@@ -9,8 +9,8 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from config import Config
-from messages import DEFAULT_EXPENSE_ORIGIN, HELP_TEXT, InputError, parse_message
-from sheets import SheetLayoutError, SheetsStore, suggest_shortcuts
+from messages import DEFAULT_ACCOUNT, HELP_TEXT, InputError, parse_message
+from sheets import ACCOUNT_COLUMNS, SheetLayoutError, SheetsStore, suggest_shortcuts
 
 logger = logging.getLogger(__name__)
 
@@ -58,17 +58,17 @@ async def accounts_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await send_text(update, "No pude leer las cuentas desde Google Sheets.")
         return
     if not origins:
-        await send_text(update, "No encontré una lista desplegable de cuentas en Origen (Egresos!G2).")
+        await send_text(update, "No encontré una lista desplegable de cuentas en Egresos!G2.")
         return
-    lines = ["Cuentas disponibles para Origen (Egresos):"]
+    lines = ["Cuentas disponibles (Origen en Egresos / Destino en Ingresos):"]
     for origin in origins:
         shortcuts = suggest_shortcuts(origin, origins)
-        suffix = " (por defecto)" if origin == DEFAULT_EXPENSE_ORIGIN else ""
+        suffix = " (por defecto)" if origin == DEFAULT_ACCOUNT else ""
         if shortcuts:
             lines.append(f"- {origin}{suffix} → {', '.join(shortcuts)}")
         else:
             lines.append(f"- {origin}{suffix}")
-    lines.append(f"\nSi dejás Origen vacío o con -, se usa {DEFAULT_EXPENSE_ORIGIN}.")
+    lines.append(f"\nSi dejás el campo vacío o con -, se usa {DEFAULT_ACCOUNT}.")
     await send_text(update, "\n".join(lines))
 
 
@@ -86,7 +86,11 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     store = context.application.bot_data["store"]
     key = f"{update.effective_chat.id}:{message.message_id}"
-    original_origins = [movement.values[6] for movement in movements if movement.sheet == "Egresos"]
+    original_accounts = [
+        movement.values[ACCOUNT_COLUMNS[movement.sheet][0]]
+        for movement in movements
+        if movement.sheet in ACCOUNT_COLUMNS
+    ]
     try:
         async with context.application.bot_data["write_lock"]:
             saved = await asyncio.to_thread(store.save, movements, key)
@@ -106,15 +110,19 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     counts = Counter(movement.sheet for movement in movements)
     details = ", ".join(f"{sheet}: {count}" for sheet, count in counts.items())
-    resolved_origins = [movement.values[6] for movement in movements if movement.sheet == "Egresos"]
+    resolved_accounts = [
+        movement.values[ACCOUNT_COLUMNS[movement.sheet][0]]
+        for movement in movements
+        if movement.sheet in ACCOUNT_COLUMNS
+    ]
     changes = list(dict.fromkeys(
         f"{before} → {after}"
-        for before, after in zip(original_origins, resolved_origins)
+        for before, after in zip(original_accounts, resolved_accounts)
         if before != after
     ))
     reply = f"Guardados {len(movements)} movimientos en {config.spreadsheet_name}.\n{details}"
     if changes:
-        reply += "\nOrígenes resueltos: " + ", ".join(changes)
+        reply += "\nCuentas resueltas: " + ", ".join(changes)
     await send_text(update, reply)
 
 

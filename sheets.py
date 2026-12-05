@@ -10,7 +10,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 from config import Config
-from messages import DEFAULT_EXPENSE_ORIGIN, HEADERS, InputError, Movement
+from messages import DEFAULT_ACCOUNT, HEADERS, InputError, Movement
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -18,6 +18,10 @@ SCOPES = [
 ]
 LOG_SHEET = "_BotRegistro"
 LOG_HEADERS = ["Mensaje Telegram", "Movimientos"]
+ACCOUNT_COLUMNS = {
+    "Egresos": (6, "G2", "Origen"),
+    "Ingresos": (1, "B2", "Destino"),
+}
 
 
 class SheetLayoutError(ValueError):
@@ -39,15 +43,15 @@ def _tokenize(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", _normalize_text(split_camel))
 
 
-def resolve_origin(raw: str, options: list[str]) -> str:
-    """Resuelve un origen al nombre exacto de la lista de validación."""
+def resolve_origin(raw: str, options: list[str], *, label: str = "Origen") -> str:
+    """Resuelve una cuenta al nombre exacto de la lista de validación."""
     if raw in options:
         return raw
     query = _normalize_text(raw)
     q_tokens = _tokenize(raw)
     q_compact = "".join(q_tokens)
     if not q_compact:
-        raise InputError(f"Origen inválido: {raw!r}. Opciones: {', '.join(options)}.")
+        raise InputError(f"{label} inválido: {raw!r}. Opciones: {', '.join(options)}.")
 
     indexed = [
         (opt, _normalize_text(opt), _tokenize(opt), "".join(_tokenize(opt)))
@@ -68,7 +72,7 @@ def resolve_origin(raw: str, options: list[str]) -> str:
         if len(acronyms) == 1:
             return acronyms[0]
         if len(acronyms) > 1:
-            raise InputError(f"Origen ambiguo: {raw!r}. Coincide con: {', '.join(acronyms)}.")
+            raise InputError(f"{label} ambiguo: {raw!r}. Coincide con: {', '.join(acronyms)}.")
 
     # 3. Prefijo único del nombre completo (ej. ita -> Itaú, cred -> Cred-Itaú).
     prefixes = [
@@ -95,7 +99,7 @@ def resolve_origin(raw: str, options: list[str]) -> str:
             if len(shortest) == 1:
                 return shortest[0]
             candidates = ", ".join(opt for opt, _ in matches)
-            raise InputError(f"Origen ambiguo: {raw!r}. Coincide con: {candidates}.")
+            raise InputError(f"{label} ambiguo: {raw!r}. Coincide con: {candidates}.")
 
     # 5. Similitud difusa para pequeños errores de tipeo (ej. efectibo -> Efectivo).
     scored = []
@@ -111,11 +115,11 @@ def resolve_origin(raw: str, options: list[str]) -> str:
         if len(scored) == 1 or best_score - scored[1][0] >= 0.1:
             return best_opt
         close = ", ".join(opt for score, opt in scored if best_score - score < 0.1)
-        raise InputError(f"Origen ambiguo: {raw!r}. Coincide con: {close}.")
+        raise InputError(f"{label} ambiguo: {raw!r}. Coincide con: {close}.")
 
     raise InputError(
-        f"Origen inválido: {raw!r}. Opciones: {', '.join(options)} "
-        f"(o dejalo vacío para usar {DEFAULT_EXPENSE_ORIGIN})."
+        f"{label} inválido: {raw!r}. Opciones: {', '.join(options)} "
+        f"(o dejalo vacío para usar {DEFAULT_ACCOUNT})."
     )
 
 
@@ -294,12 +298,15 @@ class SheetsStore:
         ]})
         self.sheets[LOG_SHEET] = self.book.worksheet(LOG_SHEET)
 
-    def expense_origins(self) -> list[str] | None:
+    def _dropdown_for(self, sheet_name: str, cell_ref: str) -> list[str] | None:
         metadata = self.book.fetch_sheet_metadata(params={
-            "ranges": [f"{quote_sheet('Egresos')}!G2"],
+            "ranges": [f"{quote_sheet(sheet_name)}!{cell_ref}"],
             "fields": "sheets.data.rowData.values.dataValidation",
         })
         return dropdown_options(metadata)
+
+    def expense_origins(self) -> list[str] | None:
+        return self._dropdown_for("Egresos", "G2")
 
     def save(self, movements: list[Movement], message_key: str) -> bool:
         """Guarda todo o nada. False si ese mensaje ya había sido guardado.
@@ -307,14 +314,25 @@ class SheetsStore:
         Ejecutar secuencialmente: un único proceso del bot por documento.
         """
         names = list(dict.fromkeys(movement.sheet for movement in movements)) + [LOG_SHEET]
-        if "Egresos" in names:
-            allowed_origins = self.expense_origins()
-            if allowed_origins:
-                for index, movement in enumerate(movements):
-                    if movement.sheet == "Egresos":
-                        resolved = resolve_origin(movement.values[6], allowed_origins)
-                        if resolved != movement.values[6]:
-                            movements[index] = Movement(movement.sheet, (*movement.values[:6], resolved))
+        cached_dropdowns: dict[str, list[str] | None] = {}
+        for sheet_name, (col_index, cell_ref, label) in ACCOUNT_COLUMNS.items():
+            if sheet_name not in names:
+                continue
+            allowed = self._dropdown_for(sheet_name, cell_ref)
+            if not allowed and sheet_name != "Egresos":
+                if "Egresos" not in cached_dropdowns:
+                    cached_dropdowns["Egresos"] = self.expense_origins()
+                allowed = cached_dropdowns["Egresos"]
+            cached_dropdowns[sheet_name] = allowed
+            if not allowed:
+                continue
+            for index, movement in enumerate(movements):
+                if movement.sheet == sheet_name:
+                    resolved = resolve_origin(movement.values[col_index], allowed, label=label)
+                    if resolved != movement.values[col_index]:
+                        values = list(movement.values)
+                        values[col_index] = resolved
+                        movements[index] = Movement(movement.sheet, tuple(values))
         ranges = [
             f"{quote_sheet(name)}!A:{chr(64 + (len(HEADERS[name]) if name in HEADERS else 2))}"
             for name in names

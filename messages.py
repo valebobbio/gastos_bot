@@ -33,13 +33,13 @@ Fechas: DD/MM/AAAA o AAAA-MM-DD; también hoy.
 Vencimiento: una fecha o - si no tiene.
 Importes: 1500, 1500,50 o 1.500,50. Punto solo: decimal (1500.50).
 Cantidad 0, vacía o -: se toma el precio unitario como total.
-Origen en gasto: si queda vacío o con -, usa Itaú por defecto.
+Cuenta (Origen en gasto / Destino en ingreso): si queda vacía o con -, usa Itaú por defecto.
 Cuotas 0: deuda sin cuotas. Cuotas pagadas debe ser 0.
 Usá - para un comentario vacío.
 También podés usar /gasto, /ingreso o /deuda al inicio de una línea.
 
 /ayuda: este mensaje
-/cuentas: cuentas disponibles para Origen en gastos y sus abreviaciones
+/cuentas: cuentas disponibles (Origen en gastos y Destino en ingresos) y sus abreviaciones
 /id: tu ID para autorizarlo en .env
 
 Si una línea tiene errores, no se guarda ninguna.
@@ -51,7 +51,8 @@ HEADERS = {
     "Ingresos": ["Origen", "Destino", "Fecha", "Comentario", "Total"],
     "Deudas": ["Fecha", "Acreedor", "Descripción", "Total", "Cuotas", "Cuotas pagadas", "Monto cuota", "Pagado", "FechaLim", "Estado"],
 }
-DEFAULT_EXPENSE_ORIGIN = "Itaú"
+DEFAULT_ACCOUNT = "Itaú"
+DEFAULT_EXPENSE_ORIGIN = DEFAULT_ACCOUNT
 
 
 class InputError(ValueError):
@@ -142,12 +143,14 @@ def parse_line(line: str, today: date) -> Movement:
             required(product, "Producto"), required(category, "Tipo"), when,
             None if not quantity or quantity == "-" else number(quantity, "Cantidad", allow_zero=True),
             number(price, "Precio unitario"),
-            None, DEFAULT_EXPENSE_ORIGIN if not origin or origin == "-" else origin,
+            None, DEFAULT_ACCOUNT if not origin or origin == "-" else origin,
         ))
     if kind == "ingreso":
         origin, destination, total, comment = fields
         return Movement("Ingresos", (
-            required(origin, "Origen"), required(destination, "Destino"), when,
+            required(origin, "Origen"),
+            DEFAULT_ACCOUNT if not destination or destination == "-" else destination,
+            when,
             "" if comment == "-" else comment, number(total, "Total"),
         ))
     creditor, description, total, installments, paid, due = fields

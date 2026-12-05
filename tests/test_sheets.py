@@ -198,6 +198,47 @@ class SheetTests(unittest.TestCase):
         self.assertIn("semanal", suggest_shortcuts("Brou/Semanal-Beca", options))
         self.assertIn("beca", suggest_shortcuts("Brou/Beca", options))
 
+    def test_income_destination_smart_resolution_and_validation(self):
+        store = self.make_store()
+        properties_metadata = store.book.fetch_sheet_metadata.return_value
+        validation_metadata = {"sheets": [{"data": [{"rowData": [{"values": [{
+            "dataValidation": {
+                "condition": {
+                    "type": "ONE_OF_LIST",
+                    "values": [
+                        {"userEnteredValue": "Itaú"},
+                        {"userEnteredValue": "Brou/Reservado-Beca"},
+                        {"userEnteredValue": "Brou/Reservado-Ahorros"},
+                        {"userEnteredValue": "MercadoPago"},
+                    ],
+                }
+            }
+        }]}]}]}]}
+
+        def metadata_side_effect(params):
+            if params.get("ranges") == ["'Ingresos'!B2"]:
+                return validation_metadata
+            return properties_metadata
+
+        store.book.fetch_sheet_metadata.side_effect = metadata_side_effect
+
+        ok_movements = parse_message(
+            "ingreso | Trabajo |  | 500 | Sueldo\n"
+            "ingreso | Venta | mp | 200 | -",
+            date(2026, 10, 2),
+        )
+        self.assertTrue(store.save(ok_movements, "123:50"))
+        requests = store.book.batch_update.call_args.args[0]["requests"]
+        rows = requests[1]["updateCells"]["rows"]
+        self.assertEqual(rows[0]["values"][1]["userEnteredValue"], {"stringValue": "Itaú"})
+        self.assertEqual(rows[1]["values"][1]["userEnteredValue"], {"stringValue": "MercadoPago"})
+
+        store.book.batch_update.reset_mock()
+        ambiguous = parse_message("ingreso | Trabajo | reservado | 500 | -", date(2026, 10, 2))
+        with self.assertRaisesRegex(InputError, "Destino ambiguo: 'reservado'"):
+            store.save(ambiguous, "123:51")
+        store.book.batch_update.assert_not_called()
+
     def test_empty_expense_quantity_does_not_write_column_d(self):
         store = self.make_store()
         movements = parse_message("gasto | Pan | Comida |  | 100 | Itaú", date(2026, 10, 2))

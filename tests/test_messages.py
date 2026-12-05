@@ -100,6 +100,16 @@ class MessageTests(unittest.TestCase):
         )
         self.assertEqual([item.values[3] for item in items], [None, None])
 
+    def test_default_income_destination(self):
+        items = parse_message(
+            "ingreso | Trabajo |  | 500 | Sueldo\n"
+            "ingreso | Venta | - | 200 | - | 01/10/2026\n"
+            "ingreso | Beca | mp | 300 | -",
+            TODAY,
+        )
+        self.assertEqual([item.values[1] for item in items], ["Itaú", "Itaú", "mp"])
+        self.assertEqual(items[1].values[2], date(2026, 10, 1))
+
 
 if __name__ == "__main__":
     unittest.main()
