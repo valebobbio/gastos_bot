@@ -2,7 +2,15 @@ import unittest
 from datetime import date
 from decimal import Decimal
 
-from messages import InputError, number, parse_message
+from messages import (
+    AdjustmentQuery,
+    InputError,
+    SummaryQuery,
+    number,
+    parse_adjustment_query,
+    parse_message,
+    parse_summary_query,
+)
 
 TODAY = date(2026, 10, 2)
 
@@ -109,6 +117,33 @@ class MessageTests(unittest.TestCase):
         )
         self.assertEqual([item.values[1] for item in items], ["Itaú", "Itaú", "mp"])
         self.assertEqual(items[1].values[2], date(2026, 10, 1))
+
+    def test_parse_summary_query(self):
+        self.assertEqual(parse_summary_query("resumen"), SummaryQuery((), None, False, False))
+        self.assertEqual(parse_summary_query("/resumen@MiBot -c"), SummaryQuery((), None, False, True))
+        self.assertEqual(parse_summary_query("resumen mes:dic"), SummaryQuery((), "dic", True, False))
+        self.assertEqual(parse_summary_query("resumen -c mes:dic"), SummaryQuery((), "dic", True, True))
+        self.assertEqual(parse_summary_query("resumen res beca dic -c"), SummaryQuery(("res", "beca", "dic"), None, False, True))
+        self.assertEqual(parse_summary_query("resumen ita mes:sep -c"), SummaryQuery(("ita",), "sep", True, True))
+        self.assertIsNone(parse_summary_query("gasto | Pan | Comida | 1 | 100 | Itaú"))
+        self.assertIsNone(parse_summary_query("hola mundo"))
+        with self.assertRaises(InputError):
+            parse_summary_query("resumen mes:")
+        with self.assertRaises(InputError):
+            parse_summary_query("resumen mes:oct mes:dic")
+
+    def test_parse_adjustment_query(self):
+        self.assertEqual(parse_adjustment_query("ajuste ita 12000"), AdjustmentQuery("ita", Decimal("12000")))
+        self.assertEqual(
+            parse_adjustment_query("/ajuste@MiBot res beca 5.000,50"),
+            AdjustmentQuery("res beca", Decimal("5000.50")),
+        )
+        self.assertEqual(parse_adjustment_query("ajuste efe 0"), AdjustmentQuery("efe", Decimal("0")))
+        self.assertEqual(parse_adjustment_query("ajuste cred -2500"), AdjustmentQuery("cred", Decimal("-2500")))
+        self.assertIsNone(parse_adjustment_query("gasto | Pan | Comida | 1 | 100 | Itaú"))
+        for bad in ("ajuste", "ajuste ita", "ajuste ita abc"):
+            with self.subTest(bad=bad), self.assertRaises(InputError):
+                parse_adjustment_query(bad)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,14 @@
 import asyncio
 import unittest
+from datetime import date
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
-from bot import accounts_command, identity, register
+from bot import accounts_command, adjustment_command, identity, register, summary_command
 from messages import InputError, Movement
+from sheets import SummaryRow
 
 
 class BotTests(unittest.IsolatedAsyncioTestCase):
@@ -135,6 +138,47 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await register(update, context)
         reply = update.effective_message.reply_text.call_args.args[0]
         self.assertIn("Guardados 1 movimientos", reply)
+
+    async def test_summary_plain_text_and_detailed_flag(self):
+        update, context, store = self.setup_context("resumen")
+        store.query_summary.return_value = [
+            SummaryRow("Diciembre", "Itaú", "$ 400", "$ 1.000", "$ 200", "$ 800", "$ 1.200"),
+            SummaryRow("Diciembre", "MercadoPago", "$ 100", "$ 50", "$ 20", "$ 30", "$ 130"),
+        ]
+        await register(update, context)
+        store.save.assert_not_called()
+        reply = update.effective_message.reply_text.call_args.args[0]
+        self.assertEqual(reply, "Balance total (Diciembre):\n- Itaú: $ 1.200\n- MercadoPago: $ 130")
+
+        update2, context2, store2 = self.setup_context("/resumen ita dic -c")
+        store2.query_summary.return_value = [
+            SummaryRow("Diciembre", "Itaú", "$ 400", "$ 1.000", "$ 200", "$ 800", "$ 1.200"),
+        ]
+        await summary_command(update2, context2)
+        reply2 = update2.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Resumen completo (Diciembre):", reply2)
+        self.assertIn("Anterior: $ 400 | Ingresos: $ 1.000 | Egresos: $ 200", reply2)
+        self.assertIn("Mensual: $ 800 | Balance total: $ 1.200", reply2)
+
+    async def test_adjustment_plain_text_and_command(self):
+        update, context, store = self.setup_context("ajuste ita 12000")
+        created = Movement("Egresos", ("Ajuste", "Otros", date(2026, 12, 8), None, Decimal("3000.00"), None, "Itaú"))
+        store.save_adjustment.return_value = (True, created)
+        store.expense_balances.return_value = [("Diciembre", "Itaú", "$ 12.000,00")]
+        await register(update, context)
+        store.save.assert_not_called()
+        store.save_adjustment.assert_called_once()
+        reply = update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Ajuste guardado", reply)
+        self.assertIn("Cuenta: Itaú | Ajuste: 3000.00", reply)
+        self.assertIn("Balance total (Diciembre):\n- Itaú: $ 12.000,00", reply)
+
+        update2, context2, store2 = self.setup_context("/ajuste mp 5000")
+        created2 = Movement("Egresos", ("Ajuste", "Otros", date(2026, 12, 8), None, Decimal("-500.00"), None, "MercadoPago"))
+        store2.save_adjustment.return_value = (True, created2)
+        await adjustment_command(update2, context2)
+        reply2 = update2.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Cuenta: MercadoPago | Ajuste: -500.00", reply2)
 
 
 if __name__ == "__main__":

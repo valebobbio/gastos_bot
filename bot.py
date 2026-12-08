@@ -9,8 +9,17 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from config import Config
-from messages import DEFAULT_ACCOUNT, HELP_TEXT, InputError, parse_message
-from sheets import ACCOUNT_COLUMNS, SheetLayoutError, SheetsStore, suggest_shortcuts
+from messages import (
+    AdjustmentQuery,
+    DEFAULT_ACCOUNT,
+    HELP_TEXT,
+    InputError,
+    SummaryQuery,
+    parse_adjustment_query,
+    parse_message,
+    parse_summary_query,
+)
+from sheets import ACCOUNT_COLUMNS, SheetLayoutError, SheetsStore, SummaryRow, suggest_shortcuts
 
 logger = logging.getLogger(__name__)
 
@@ -72,11 +81,143 @@ async def accounts_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await send_text(update, "\n".join(lines))
 
 
+def format_summary_rows(rows: list[SummaryRow], *, detailed: bool = False) -> str:
+    grouped: dict[str, list[SummaryRow]] = {}
+    for row in rows:
+        grouped.setdefault(row.month, []).append(row)
+    sections = []
+    for month_name, items in grouped.items():
+        if not detailed:
+            lines = [f"Balance total ({month_name}):"]
+            lines.extend(f"- {item.account}: {item.total_balance}" for item in items)
+        else:
+            lines = [f"Resumen completo ({month_name}):"]
+            for item in items:
+                lines.append(f"- {item.account}")
+                lines.append(
+                    f"  Anterior: {item.previous_total} | Ingresos: {item.total_income} | Egresos: {item.total_expenses}"
+                )
+                lines.append(
+                    f"  Mensual: {item.monthly_balance} | Balance total: {item.total_balance}"
+                )
+        sections.append("\n".join(lines))
+    return "\n\n".join(sections)
+
+
+async def _handle_summary(update: Update, context: ContextTypes.DEFAULT_TYPE, query: SummaryQuery) -> None:
+    config = context.application.bot_data["config"]
+    store = context.application.bot_data["store"]
+    today = datetime.now(config.timezone).date()
+    try:
+        rows = await asyncio.to_thread(store.query_summary, query, today)
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return
+    except Exception as exc:
+        logger.error("Error al leer Resumen en Sheets (%s)", type(exc).__name__)
+        await send_text(update, "No pude leer el resumen desde Google Sheets.")
+        return
+    await send_text(update, format_summary_rows(rows, detailed=query.detailed))
+
+
+async def summary_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await authorized(update, context):
+        return
+    message = update.effective_message
+    if not message or not message.text:
+        return
+    try:
+        query = parse_summary_query(message.text)
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return
+    if query is not None:
+        await _handle_summary(update, context, query)
+
+
+async def _append_expense_balances(reply: str, store: SheetsStore, movements: list) -> str:
+    if not any(movement.sheet == "Egresos" for movement in movements):
+        return reply
+    try:
+        balances = await asyncio.to_thread(store.expense_balances, movements)
+    except Exception as exc:
+        logger.warning("No se pudo leer el balance en Resumen (%s)", type(exc).__name__)
+        balances = []
+    if not balances:
+        return reply
+    grouped_balances: dict[str, list[tuple[str, str]]] = {}
+    for month_name, account, balance in balances:
+        grouped_balances.setdefault(month_name, []).append((account, balance))
+    sections = []
+    for month_name, items in grouped_balances.items():
+        lines = [f"Balance total ({month_name}):"]
+        lines.extend(f"- {account}: {balance}" for account, balance in items)
+        sections.append("\n".join(lines))
+    return reply + "\n\n" + "\n".join(sections)
+
+
+async def _handle_adjustment(update: Update, context: ContextTypes.DEFAULT_TYPE, query: AdjustmentQuery) -> None:
+    config = context.application.bot_data["config"]
+    store = context.application.bot_data["store"]
+    message = update.effective_message
+    key = f"{update.effective_chat.id}:{message.message_id}"
+    today = datetime.now(config.timezone).date()
+    try:
+        async with context.application.bot_data["write_lock"]:
+            saved, movement = await asyncio.to_thread(store.save_adjustment, query, today, key)
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return
+    except Exception as exc:
+        logger.error("Error al guardar ajuste en Sheets (%s)", type(exc).__name__)
+        await send_text(update,
+            "No pude confirmar el guardado del ajuste en Google Sheets. Revisá el documento antes de reenviar: "
+            "si hubo un corte de conexión, el mensaje podría haberse guardado."
+        )
+        return
+    if not saved:
+        await send_text(update, "Este mensaje ya estaba guardado; no se duplicó.")
+        return
+    reply = (
+        f"Ajuste guardado en {config.spreadsheet_name}.\n"
+        f"Cuenta: {movement.values[6]} | Ajuste: {movement.values[4]:.2f}"
+    )
+    reply = await _append_expense_balances(reply, store, [movement])
+    await send_text(update, reply)
+
+
+async def adjustment_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await authorized(update, context):
+        return
+    message = update.effective_message
+    if not message or not message.text:
+        return
+    try:
+        query = parse_adjustment_query(message.text)
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return
+    if query is not None:
+        await _handle_adjustment(update, context, query)
+
+
 async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await authorized(update, context):
         return
     message = update.effective_message
     if not message or not message.text:
+        return
+    try:
+        summary_query = parse_summary_query(message.text)
+        adjustment_query = None if summary_query is not None else parse_adjustment_query(message.text)
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return
+    if summary_query is not None:
+        await _handle_summary(update, context, summary_query)
+        return
+    if adjustment_query is not None:
+        await _handle_adjustment(update, context, adjustment_query)
         return
     config = context.application.bot_data["config"]
     try:
@@ -123,22 +264,7 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     reply = f"Guardados {len(movements)} movimientos en {config.spreadsheet_name}.\n{details}"
     if changes:
         reply += "\nCuentas resueltas: " + ", ".join(changes)
-    if any(movement.sheet == "Egresos" for movement in movements):
-        try:
-            balances = await asyncio.to_thread(store.expense_balances, movements)
-        except Exception as exc:
-            logger.warning("No se pudo leer el balance en Resumen (%s)", type(exc).__name__)
-            balances = []
-        if balances:
-            grouped_balances: dict[str, list[tuple[str, str]]] = {}
-            for month_name, account, balance in balances:
-                grouped_balances.setdefault(month_name, []).append((account, balance))
-            sections = []
-            for month_name, items in grouped_balances.items():
-                lines = [f"Balance total ({month_name}):"]
-                lines.extend(f"- {account}: {balance}" for account, balance in items)
-                sections.append("\n".join(lines))
-            reply += "\n\n" + "\n".join(sections)
+    reply = await _append_expense_balances(reply, store, movements)
     await send_text(update, reply)
 
 
@@ -174,6 +300,8 @@ def main() -> None:
     app.add_handler(CommandHandler("id", identity))
     app.add_handler(CommandHandler(["start", "help", "ayuda"], help_command))
     app.add_handler(CommandHandler("cuentas", accounts_command))
+    app.add_handler(CommandHandler("resumen", summary_command))
+    app.add_handler(CommandHandler("ajuste", adjustment_command))
     # Los comandos de registro pasan por el mismo parser que el texto normal.
     app.add_handler(CommandHandler(["gasto", "egreso", "ingreso", "deuda"], register))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, register))

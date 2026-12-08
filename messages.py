@@ -40,6 +40,8 @@ También podés usar /gasto, /ingreso o /deuda al inicio de una línea.
 
 /ayuda: este mensaje
 /cuentas: cuentas disponibles (Origen en gastos y Destino en ingresos) y sus abreviaciones
+/resumen: balance del mes actual (también: resumen mes:dic, resumen ita, resumen ita dic; agregá -c para ver todas las columnas)
+/ajuste: registra un gasto de ajuste según el saldo real (ejemplo: ajuste ita 15000)
 /id: tu ID para autorizarlo en .env
 
 Si una línea tiene errores, no se guarda ninguna.
@@ -57,6 +59,71 @@ DEFAULT_EXPENSE_ORIGIN = DEFAULT_ACCOUNT
 
 class InputError(ValueError):
     """Error de entrada que puede mostrarse al usuario."""
+
+
+@dataclass(frozen=True)
+class SummaryQuery:
+    tokens: tuple[str, ...]
+    month: str | None = None
+    month_explicit: bool = False
+    detailed: bool = False
+
+
+def parse_summary_query(text: str) -> SummaryQuery | None:
+    """Parsea 'resumen ...' o '/resumen ...'. Devuelve None si el texto no es un resumen."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != 1 or "|" in lines[0]:
+        return None
+    raw_tokens = lines[0].split()
+    command = raw_tokens[0].lower().lstrip("/").split("@", 1)[0]
+    if command != "resumen":
+        return None
+
+    detailed = False
+    month: str | None = None
+    month_explicit = False
+    rest: list[str] = []
+    idx = 1
+    while idx < len(raw_tokens):
+        token = raw_tokens[idx]
+        lower = token.lower()
+        if lower == "-c":
+            detailed = True
+        elif lower.startswith("mes:"):
+            if month_explicit:
+                raise InputError("Indicá solo un parámetro mes:<mes>.")
+            value = token[4:].strip()
+            if not value:
+                raise InputError("Indicá un mes después de mes: (ejemplo: resumen mes:dic).")
+            month = value
+            month_explicit = True
+        else:
+            rest.append(token)
+        idx += 1
+    return SummaryQuery(tuple(rest), month=month, month_explicit=month_explicit, detailed=detailed)
+
+
+@dataclass(frozen=True)
+class AdjustmentQuery:
+    account: str
+    amount: Decimal
+
+
+def parse_adjustment_query(text: str) -> AdjustmentQuery | None:
+    """Parsea 'ajuste <cuenta> <monto>' o '/ajuste <cuenta> <monto>'."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != 1 or "|" in lines[0]:
+        return None
+    raw_tokens = lines[0].split()
+    command = raw_tokens[0].lower().lstrip("/").split("@", 1)[0]
+    if command != "ajuste":
+        return None
+    if len(raw_tokens) < 3:
+        raise InputError("Uso: ajuste <cuenta> <monto> (ejemplo: ajuste ita 15000).")
+    account = " ".join(raw_tokens[1:-1]).strip()
+    if not account:
+        raise InputError("Cuenta: no puede estar vacía.")
+    return AdjustmentQuery(account=account, amount=signed_number(raw_tokens[-1], "Monto"))
 
 
 @dataclass(frozen=True)
@@ -97,6 +164,16 @@ def number(text: str, label: str, *, allow_zero: bool = False) -> Decimal:
     if result > Decimal("1000000000000") or result < 0 or (result == 0 and not allow_zero):
         raise InputError(f"{label}: debe ser {'mayor o igual a' if allow_zero else 'mayor que'} 0 y no superar 1 billón.")
     return result
+
+
+def signed_number(text: str, label: str) -> Decimal:
+    text = text.strip()
+    negative = text.startswith("-")
+    unsigned = text[1:] if negative else text
+    if not unsigned:
+        raise InputError(f"{label}: número inválido. Usá 1500, 1500,50 o 1.500,50.")
+    value = number(unsigned, label, allow_zero=True)
+    return -value if negative else value
 
 
 def integer(text: str, label: str) -> int:

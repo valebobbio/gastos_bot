@@ -1,7 +1,8 @@
 """Persistencia atómica en las hojas de la plantilla de gastos."""
 
+from dataclasses import dataclass
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 import re
 import unicodedata
@@ -10,7 +11,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 from config import Config
-from messages import DEFAULT_ACCOUNT, HEADERS, InputError, Movement
+from messages import AdjustmentQuery, DEFAULT_ACCOUNT, HEADERS, InputError, Movement, SummaryQuery
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -234,23 +235,106 @@ def resolve_billing_month(target: date, rows: list[list]) -> str | None:
     return None
 
 
-def extract_balances(rows: list[list]) -> dict[tuple[str, str], str]:
-    """Mapea (mes_normalizado, cuenta_normalizada) -> Balance total (col G) desde Resumen."""
-    balances: dict[tuple[str, str], str] = {}
+@dataclass(frozen=True)
+class SummaryRow:
+    month: str
+    account: str
+    previous_total: str
+    total_income: str
+    total_expenses: str
+    monthly_balance: str
+    total_balance: str
+
+
+def extract_summary_rows(rows: list[list]) -> list[SummaryRow]:
+    """Extrae filas completas (cols A..G) desde la hoja Resumen."""
+    items: list[SummaryRow] = []
     current_month = ""
     for row in rows[1:]:
         if not row:
             continue
-        raw_month = str(row[0]).strip()
+        padded = [str(row[i]).strip() if i < len(row) and row[i] is not None else "" for i in range(7)]
+        if padded[0]:
+            current_month = padded[0]
+        account = padded[1]
+        if current_month and account and any(padded[2:]):
+            items.append(SummaryRow(
+                month=current_month,
+                account=account,
+                previous_total=padded[2],
+                total_income=padded[3],
+                total_expenses=padded[4],
+                monthly_balance=padded[5],
+                total_balance=padded[6],
+            ))
+    return items
+
+
+def extract_balances(rows: list[list]) -> dict[tuple[str, str], str]:
+    """Mapea (mes_normalizado, cuenta_normalizada) -> Balance total (col G) desde Resumen."""
+    return {
+        (_normalize_text(item.month), _normalize_text(item.account)): item.total_balance
+        for item in extract_summary_rows(rows)
+        if item.total_balance
+    }
+
+
+def _parse_numeric_balance(value) -> Decimal | None:
+    if isinstance(value, bool) or value in ("", None):
+        return None
+    if isinstance(value, (int, float)):
+        return Decimal(str(value))
+    cleaned = re.sub(r"[^0-9,.\-]", "", str(value).strip())
+    if not cleaned or cleaned == "-":
+        return None
+    if "," in cleaned:
+        cleaned = cleaned.replace(".", "").replace(",", ".")
+    try:
+        return Decimal(cleaned)
+    except InvalidOperation:
+        return None
+
+
+def extract_numeric_balances(rows: list[list]) -> tuple[list[str], dict[tuple[str, str], Decimal]]:
+    """Extrae cuentas disponibles y (mes_norm, cuenta_norm) -> Balance total numérico desde Resumen."""
+    accounts: list[str] = []
+    seen_accounts: set[str] = set()
+    balances: dict[tuple[str, str], Decimal] = {}
+    current_month = ""
+    for row in rows[1:]:
+        if not row:
+            continue
+        raw_month = str(row[0]).strip() if row[0] is not None else ""
         if raw_month:
             current_month = raw_month
-        if len(row) < 7:
+        if len(row) < 2 or row[1] is None:
             continue
-        raw_account = str(row[1]).strip()
-        raw_balance = str(row[6]).strip()
-        if current_month and raw_account and raw_balance:
-            balances[(_normalize_text(current_month), _normalize_text(raw_account))] = raw_balance
-    return balances
+        account = str(row[1]).strip()
+        if not account:
+            continue
+        if account not in seen_accounts:
+            seen_accounts.add(account)
+            accounts.append(account)
+        if current_month and len(row) >= 7:
+            numeric = _parse_numeric_balance(row[6])
+            if numeric is not None:
+                balances[(_normalize_text(current_month), _normalize_text(account))] = numeric
+    return accounts, balances
+
+
+def resolve_summary_months(query: str, available_months: list[str]) -> list[str]:
+    """Devuelve todos los meses que coinciden con el prefijo (incluyendo sep -> Setiembre)."""
+    norm_query = _normalize_text(query)
+    if not norm_query:
+        return []
+    matches = []
+    for month in available_months:
+        norm_month = _normalize_text(month)
+        if norm_month.startswith(norm_query):
+            matches.append(month)
+        elif norm_month == "setiembre" and "septiembre".startswith(norm_query):
+            matches.append(month)
+    return matches
 
 
 def dropdown_options(metadata: dict) -> list[str] | None:
@@ -390,16 +474,131 @@ class SheetsStore:
     def expense_origins(self) -> list[str] | None:
         return self._dropdown_for("Egresos", "G2")
 
+    def _read_calendar_rows(self) -> list[list]:
+        calendar_result = self.book.values_batch_get(
+            [f"{quote_sheet(CALENDAR_SHEET)}!A:C"],
+            params={"valueRenderOption": "UNFORMATTED_VALUE", "dateTimeRenderOption": "SERIAL_NUMBER"},
+        )
+        return calendar_result["valueRanges"][0].get("values", [])
+
+    def _read_summary_rows(self, *, unformatted: bool = False) -> list[list]:
+        option = "UNFORMATTED_VALUE" if unformatted else "FORMATTED_VALUE"
+        summary_result = self.book.values_batch_get(
+            [f"{quote_sheet(SUMMARY_SHEET)}!A:G"],
+            params={"valueRenderOption": option},
+        )
+        return summary_result["valueRanges"][0].get("values", [])
+
+    def save_adjustment(
+        self, query: AdjustmentQuery, today: date, message_key: str,
+    ) -> tuple[bool, Movement]:
+        """Registra un egreso de ajuste para que Balance total coincida con query.amount."""
+        if SUMMARY_SHEET not in self.sheets:
+            raise InputError(f"No encontré la hoja {SUMMARY_SHEET}.")
+        if CALENDAR_SHEET not in self.sheets:
+            raise InputError(f"No encontré la hoja {CALENDAR_SHEET}.")
+        current_month = resolve_billing_month(today, self._read_calendar_rows())
+        if not current_month:
+            raise InputError(
+                f"La fecha actual no corresponde a ningún mes en {CALENDAR_SHEET}."
+            )
+        available_accounts, numeric_balances = extract_numeric_balances(
+            self._read_summary_rows(unformatted=True)
+        )
+        if not available_accounts:
+            raise InputError(f"No hay datos en la hoja {SUMMARY_SHEET}.")
+        resolved_account = resolve_origin(query.account, available_accounts, label="Cuenta")
+        key = (_normalize_text(current_month), _normalize_text(resolved_account))
+        if key not in numeric_balances:
+            raise InputError(
+                f"No encontré un Balance total numérico para {resolved_account} en {current_month}."
+            )
+        difference = (numeric_balances[key] - query.amount).quantize(Decimal("0.01"))
+        if difference == 0:
+            raise InputError(
+                f"El balance actual de {resolved_account} en {current_month} ya es {query.amount}; "
+                "no se registró ningún ajuste."
+            )
+        movement = Movement("Egresos", (
+            "Ajuste", "Otros", today, None, difference, None, resolved_account,
+        ))
+        saved = self.save([movement], message_key)
+        return saved, movement
+
+    def query_summary(self, query: SummaryQuery, today: date) -> list[SummaryRow]:
+        """Consulta filas de Resumen según mes (actual o indicado) y cuenta opcional."""
+        if SUMMARY_SHEET not in self.sheets:
+            raise InputError(f"No encontré la hoja {SUMMARY_SHEET}.")
+        summary_items = extract_summary_rows(self._read_summary_rows())
+        if not summary_items:
+            raise InputError(f"No hay datos en la hoja {SUMMARY_SHEET}.")
+
+        available_months = list(dict.fromkeys(item.month for item in summary_items))
+        available_accounts = list(dict.fromkeys(item.account for item in summary_items))
+
+        def current_billing_month() -> str:
+            if CALENDAR_SHEET not in self.sheets:
+                raise InputError(f"No encontré la hoja {CALENDAR_SHEET}. Usá resumen mes:<mes>.")
+            current = resolve_billing_month(today, self._read_calendar_rows())
+            if not current:
+                raise InputError(
+                    f"La fecha actual no corresponde a ningún mes en {CALENDAR_SHEET}. "
+                    "Usá resumen mes:<mes>."
+                )
+            return current
+
+        account_query: str | None = None
+        if query.month_explicit:
+            target_months = resolve_summary_months(query.month or "", available_months)
+            if not target_months:
+                raise InputError(
+                    f"Mes inválido: {query.month!r}. Meses disponibles: {', '.join(available_months)}."
+                )
+            if query.tokens:
+                account_query = " ".join(query.tokens)
+        elif not query.tokens:
+            target_months = [current_billing_month()]
+        elif len(query.tokens) == 1:
+            account_query = query.tokens[0]
+            target_months = [current_billing_month()]
+        else:
+            trailing_months = resolve_summary_months(query.tokens[-1], available_months)
+            if trailing_months:
+                target_months = trailing_months
+                account_query = " ".join(query.tokens[:-1])
+            else:
+                account_query = " ".join(query.tokens)
+                target_months = [current_billing_month()]
+
+        resolved_account: str | None = None
+        if account_query is not None:
+            resolved_account = resolve_origin(account_query, available_accounts, label="Cuenta")
+
+        target_account_norm = _normalize_text(resolved_account) if resolved_account else None
+        rows: list[SummaryRow] = []
+        for month in target_months:
+            month_norm = _normalize_text(month)
+            for item in summary_items:
+                if _normalize_text(item.month) != month_norm:
+                    continue
+                if target_account_norm is not None and _normalize_text(item.account) != target_account_norm:
+                    continue
+                rows.append(item)
+
+        if not rows:
+            if resolved_account:
+                raise InputError(
+                    f"No hay datos en {SUMMARY_SHEET} para {resolved_account} en {', '.join(target_months)}."
+                )
+            raise InputError(f"No hay datos en {SUMMARY_SHEET} para {', '.join(target_months)}.")
+        return rows
+
     def expense_balances(self, movements: list[Movement]) -> list[tuple[str, str, str]]:
         """Lee el Balance total (col G de Resumen) para los (mes, cuenta) de los egresos."""
         expenses = [movement for movement in movements if movement.sheet == "Egresos"]
         if not expenses or SUMMARY_SHEET not in self.sheets or CALENDAR_SHEET not in self.sheets:
             return []
-        calendar_result = self.book.values_batch_get(
-            [f"{quote_sheet(CALENDAR_SHEET)}!A:C"],
-            params={"valueRenderOption": "UNFORMATTED_VALUE", "dateTimeRenderOption": "SERIAL_NUMBER"},
-        )
-        calendar_rows = calendar_result["valueRanges"][0].get("values", [])
+        calendar_rows = self._read_calendar_rows()
         pairs: list[tuple[str, str]] = []
         seen: set[tuple[str, str]] = set()
         for movement in expenses:
@@ -413,12 +612,7 @@ class SheetsStore:
                 pairs.append((month_name, account))
         if not pairs:
             return []
-        summary_result = self.book.values_batch_get(
-            [f"{quote_sheet(SUMMARY_SHEET)}!A:G"],
-            params={"valueRenderOption": "FORMATTED_VALUE"},
-        )
-        summary_rows = summary_result["valueRanges"][0].get("values", [])
-        balances = extract_balances(summary_rows)
+        balances = extract_balances(self._read_summary_rows())
         result = []
         for month_name, account in pairs:
             key = (_normalize_text(month_name), _normalize_text(account))

@@ -4,7 +4,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from messages import HEADERS, InputError, parse_message
+from messages import HEADERS, InputError, parse_adjustment_query, parse_message, parse_summary_query
 from sheets import (
     CALENDAR_SHEET,
     LOG_HEADERS,
@@ -16,6 +16,7 @@ from sheets import (
     next_data_row,
     resolve_billing_month,
     resolve_origin,
+    resolve_summary_months,
     suggest_shortcuts,
 )
 
@@ -329,6 +330,120 @@ class SheetTests(unittest.TestCase):
                 ("Octubre", "MercadoPago", "$ 400,00"),
             ],
         )
+
+    def test_resolve_summary_months_prefix_setiembre_and_multiple(self):
+        months = ["Abril", "Agosto", "Setiembre", "Octubre", "Diciembre"]
+        self.assertEqual(resolve_summary_months("dic", months), ["Diciembre"])
+        self.assertEqual(resolve_summary_months("sep", months), ["Setiembre"])
+        self.assertEqual(resolve_summary_months("septiembre", months), ["Setiembre"])
+        self.assertEqual(resolve_summary_months("set", months), ["Setiembre"])
+        self.assertEqual(resolve_summary_months("a", months), ["Abril", "Agosto"])
+        self.assertEqual(resolve_summary_months("xyz", months), [])
+
+    def test_query_summary_modes(self):
+        store = self.make_store({
+            CALENDAR_SHEET: [
+                ["Mes", "Inicio", "Fin"],
+                ["Agosto", "6/8", "2/9"],
+                ["Setiembre", "3/9", "7/10"],
+                ["Octubre", "8/10", "4/11"],
+                ["Diciembre", "3/12", "31/12"],
+            ],
+            SUMMARY_SHEET: [
+                ["Mes", "Cuenta", "Total anterior", "Total ingresos", "Total egresos", "Balance mensual", "Balance total"],
+                ["Abril", "Itaú", "$ 100", "$ 200", "$ 50", "$ 150", "$ 250"],
+                ["Agosto", "Itaú", "$ 250", "$ 300", "$ 100", "$ 200", "$ 450"],
+                ["Setiembre", "Itaú", "$ 450", "$ 0", "$ 50", "-$ 50", "$ 400"],
+                ["Diciembre", "Itaú", "$ 400", "$ 1.000", "$ 200", "$ 800", "$ 1.200"],
+                ["Diciembre", "Brou/Reservado-Beca", "$ 500", "$ 100", "$ 0", "$ 100", "$ 600"],
+                ["Diciembre", "MercadoPago", "$ 100", "$ 50", "$ 20", "$ 30", "$ 130"],
+            ],
+        })
+        store.sheets[CALENDAR_SHEET] = SimpleNamespace(id=5, row_count=100)
+        store.sheets[SUMMARY_SHEET] = SimpleNamespace(id=6, row_count=100)
+        today = date(2026, 12, 8)
+
+        # resumen -> todas las cuentas del mes actual (Diciembre)
+        rows = store.query_summary(parse_summary_query("resumen"), today)
+        self.assertEqual([(r.month, r.account, r.total_balance) for r in rows], [
+            ("Diciembre", "Itaú", "$ 1.200"),
+            ("Diciembre", "Brou/Reservado-Beca", "$ 600"),
+            ("Diciembre", "MercadoPago", "$ 130"),
+        ])
+
+        # resumen mes:sep -> caso particular sep -> Setiembre
+        rows = store.query_summary(parse_summary_query("resumen mes:sep"), today)
+        self.assertEqual([(r.month, r.account) for r in rows], [("Setiembre", "Itaú")])
+
+        # resumen mes:a -> prefijo con varios meses (Abril y Agosto)
+        rows = store.query_summary(parse_summary_query("resumen mes:a"), today)
+        self.assertEqual([(r.month, r.account) for r in rows], [("Abril", "Itaú"), ("Agosto", "Itaú")])
+
+        # resumen <cuenta con espacio> -> mes actual
+        rows = store.query_summary(parse_summary_query("resumen res beca"), today)
+        self.assertEqual([(r.month, r.account, r.total_balance) for r in rows], [
+            ("Diciembre", "Brou/Reservado-Beca", "$ 600"),
+        ])
+
+        # resumen <cuenta con espacio> <mes>
+        rows = store.query_summary(parse_summary_query("resumen res beca dic"), today)
+        self.assertEqual([(r.month, r.account) for r in rows], [("Diciembre", "Brou/Reservado-Beca")])
+
+        # resumen <cuenta> mes:<mes>
+        rows = store.query_summary(parse_summary_query("resumen ita mes:sep"), today)
+        self.assertEqual([(r.month, r.account, r.total_balance) for r in rows], [("Setiembre", "Itaú", "$ 400")])
+
+        # Fecha fuera de Calendario_pagos
+        with self.assertRaisesRegex(InputError, "Calendario_pagos"):
+            store.query_summary(parse_summary_query("resumen"), date(2026, 1, 15))
+
+    def test_save_adjustment_writes_expense_with_empty_quantity_and_balance_diff(self):
+        store = self.make_store({
+            CALENDAR_SHEET: [
+                ["Mes", "Inicio", "Fin"],
+                ["Diciembre", "3/12", "31/12"],
+            ],
+            SUMMARY_SHEET: [
+                ["Mes", "Cuenta", "Total anterior", "Total ingresos", "Total egresos", "Balance mensual", "Balance total"],
+                ["Diciembre", "Itaú", 10000, 5000, 0, 5000, 15000],
+                ["Diciembre", "MercadoPago", 0, 10000, 0, 10000, 10000],
+            ],
+        })
+        store.sheets[CALENDAR_SHEET] = SimpleNamespace(id=5, row_count=100)
+        store.sheets[SUMMARY_SHEET] = SimpleNamespace(id=6, row_count=100)
+        today = date(2026, 12, 8)
+
+        saved, movement = store.save_adjustment(parse_adjustment_query("ajuste ita 12000"), today, "123:70")
+        self.assertTrue(saved)
+        self.assertEqual(movement.sheet, "Egresos")
+        self.assertEqual(movement.values, ("Ajuste", "Otros", today, None, Decimal("3000.00"), None, "Itaú"))
+        requests = store.book.batch_update.call_args.args[0]["requests"]
+        expense_updates = [
+            req["updateCells"]
+            for req in requests
+            if "updateCells" in req and req["updateCells"]["start"]["sheetId"] == store.sheets["Egresos"].id
+        ]
+        # Columna D (índice 3) no se escribe: A:C y E:G
+        self.assertEqual(len(expense_updates), 2)
+        self.assertEqual(expense_updates[0]["start"]["columnIndex"], 0)
+        self.assertEqual(expense_updates[0]["rows"][0]["values"][0]["userEnteredValue"], {"stringValue": "Ajuste"})
+        self.assertEqual(expense_updates[0]["rows"][0]["values"][1]["userEnteredValue"], {"stringValue": "Otros"})
+        self.assertEqual(expense_updates[1]["start"]["columnIndex"], 4)
+        self.assertEqual(expense_updates[1]["rows"][0]["values"][0]["userEnteredValue"], {"numberValue": 3000.0})
+        self.assertEqual(expense_updates[1]["rows"][0]["values"][2]["userEnteredValue"], {"stringValue": "Itaú"})
+
+        # Si el monto real es mayor al balance actual, el ajuste resulta negativo.
+        store.book.batch_update.reset_mock()
+        saved2, movement2 = store.save_adjustment(parse_adjustment_query("ajuste mp 12500"), today, "123:71")
+        self.assertTrue(saved2)
+        self.assertEqual(movement2.values[4], Decimal("-2500.00"))
+        self.assertEqual(movement2.values[6], "MercadoPago")
+
+        # Si el balance ya coincide, no guarda nada.
+        store.book.batch_update.reset_mock()
+        with self.assertRaisesRegex(InputError, "ya es 15000"):
+            store.save_adjustment(parse_adjustment_query("ajuste ita 15000"), today, "123:72")
+        store.book.batch_update.assert_not_called()
 
     def test_empty_expense_quantity_does_not_write_column_d(self):
         store = self.make_store()
