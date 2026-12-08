@@ -1,6 +1,6 @@
 """Persistencia atómica en las hojas de la plantilla de gastos."""
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from difflib import SequenceMatcher
 import re
@@ -18,6 +18,8 @@ SCOPES = [
 ]
 LOG_SHEET = "_BotRegistro"
 LOG_HEADERS = ["Mensaje Telegram", "Movimientos"]
+SUMMARY_SHEET = "Resumen"
+CALENDAR_SHEET = "Calendario_pagos"
 ACCOUNT_COLUMNS = {
     "Egresos": (6, "G2", "Origen"),
     "Ingresos": (1, "B2", "Destino"),
@@ -171,6 +173,86 @@ def suggest_shortcuts(option: str, options: list[str]) -> list[str]:
     return suggestions[:2]
 
 
+def _parse_calendar_date(value) -> tuple[date | None, tuple[int, int]] | None:
+    """Devuelve (fecha_completa_o_None, (mes, día)) para una celda de Calendario_pagos."""
+    if isinstance(value, bool) or value in ("", None):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = date(1899, 12, 30) + timedelta(days=int(value))
+        return parsed, (parsed.month, parsed.day)
+    text = str(value).strip()
+    match = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", text)
+    if match:
+        day, month, year = map(int, match.groups())
+        try:
+            parsed = date(year, month, day)
+        except ValueError:
+            return None
+        return parsed, (parsed.month, parsed.day)
+    match = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", text)
+    if match:
+        year, month, day = map(int, match.groups())
+        try:
+            parsed = date(year, month, day)
+        except ValueError:
+            return None
+        return parsed, (parsed.month, parsed.day)
+    match = re.fullmatch(r"(\d{1,2})/(\d{1,2})", text)
+    if match:
+        day, month = map(int, match.groups())
+        try:
+            date(2000, month, day)
+        except ValueError:
+            return None
+        return None, (month, day)
+    return None
+
+
+def resolve_billing_month(target: date, rows: list[list]) -> str | None:
+    """Encuentra el mes (col A) cuyo rango Inicio..Fin (cols B..C, inclusivo) contiene target."""
+    entries = []
+    for row in rows:
+        if len(row) < 3:
+            continue
+        month_name = str(row[0]).strip()
+        start = _parse_calendar_date(row[1])
+        end = _parse_calendar_date(row[2])
+        if month_name and start and end:
+            entries.append((month_name, start, end))
+
+    for month_name, (start_date, _), (end_date, _) in entries:
+        if start_date and end_date and start_date <= target <= end_date:
+            return month_name
+
+    target_md = (target.month, target.day)
+    for month_name, (_, start_md), (_, end_md) in entries:
+        if start_md <= end_md:
+            if start_md <= target_md <= end_md:
+                return month_name
+        elif target_md >= start_md or target_md <= end_md:
+            return month_name
+    return None
+
+
+def extract_balances(rows: list[list]) -> dict[tuple[str, str], str]:
+    """Mapea (mes_normalizado, cuenta_normalizada) -> Balance total (col G) desde Resumen."""
+    balances: dict[tuple[str, str], str] = {}
+    current_month = ""
+    for row in rows[1:]:
+        if not row:
+            continue
+        raw_month = str(row[0]).strip()
+        if raw_month:
+            current_month = raw_month
+        if len(row) < 7:
+            continue
+        raw_account = str(row[1]).strip()
+        raw_balance = str(row[6]).strip()
+        if current_month and raw_account and raw_balance:
+            balances[(_normalize_text(current_month), _normalize_text(raw_account))] = raw_balance
+    return balances
+
+
 def dropdown_options(metadata: dict) -> list[str] | None:
     """Extrae las opciones de una regla ONE_OF_LIST desde metadata de una celda."""
     for sheet in metadata.get("sheets", []):
@@ -307,6 +389,42 @@ class SheetsStore:
 
     def expense_origins(self) -> list[str] | None:
         return self._dropdown_for("Egresos", "G2")
+
+    def expense_balances(self, movements: list[Movement]) -> list[tuple[str, str, str]]:
+        """Lee el Balance total (col G de Resumen) para los (mes, cuenta) de los egresos."""
+        expenses = [movement for movement in movements if movement.sheet == "Egresos"]
+        if not expenses or SUMMARY_SHEET not in self.sheets or CALENDAR_SHEET not in self.sheets:
+            return []
+        calendar_result = self.book.values_batch_get(
+            [f"{quote_sheet(CALENDAR_SHEET)}!A:C"],
+            params={"valueRenderOption": "UNFORMATTED_VALUE", "dateTimeRenderOption": "SERIAL_NUMBER"},
+        )
+        calendar_rows = calendar_result["valueRanges"][0].get("values", [])
+        pairs: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for movement in expenses:
+            month_name = resolve_billing_month(movement.values[2], calendar_rows)
+            if not month_name:
+                continue
+            account = str(movement.values[6])
+            key = (_normalize_text(month_name), _normalize_text(account))
+            if key not in seen:
+                seen.add(key)
+                pairs.append((month_name, account))
+        if not pairs:
+            return []
+        summary_result = self.book.values_batch_get(
+            [f"{quote_sheet(SUMMARY_SHEET)}!A:G"],
+            params={"valueRenderOption": "FORMATTED_VALUE"},
+        )
+        summary_rows = summary_result["valueRanges"][0].get("values", [])
+        balances = extract_balances(summary_rows)
+        result = []
+        for month_name, account in pairs:
+            key = (_normalize_text(month_name), _normalize_text(account))
+            if key in balances:
+                result.append((month_name, account, balances[key]))
+        return result
 
     def save(self, movements: list[Movement], message_key: str) -> bool:
         """Guarda todo o nada. False si ese mensaje ya había sido guardado.

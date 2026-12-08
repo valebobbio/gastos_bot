@@ -123,6 +123,22 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     reply = f"Guardados {len(movements)} movimientos en {config.spreadsheet_name}.\n{details}"
     if changes:
         reply += "\nCuentas resueltas: " + ", ".join(changes)
+    if any(movement.sheet == "Egresos" for movement in movements):
+        try:
+            balances = await asyncio.to_thread(store.expense_balances, movements)
+        except Exception as exc:
+            logger.warning("No se pudo leer el balance en Resumen (%s)", type(exc).__name__)
+            balances = []
+        if balances:
+            grouped_balances: dict[str, list[tuple[str, str]]] = {}
+            for month_name, account, balance in balances:
+                grouped_balances.setdefault(month_name, []).append((account, balance))
+            sections = []
+            for month_name, items in grouped_balances.items():
+                lines = [f"Balance total ({month_name}):"]
+                lines.extend(f"- {account}: {balance}" for account, balance in items)
+                sections.append("\n".join(lines))
+            reply += "\n\n" + "\n".join(sections)
     await send_text(update, reply)
 
 

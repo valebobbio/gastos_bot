@@ -18,6 +18,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         )
         store = Mock()
         store.save.return_value = True
+        store.expense_balances.return_value = []
         config = SimpleNamespace(
             allowed_users=frozenset({123}), timezone=ZoneInfo("UTC"), spreadsheet_name="2026",
         )
@@ -112,6 +113,28 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await accounts_command(update, context)
         reply = update.effective_message.reply_text.call_args.args[0]
         self.assertIn("No encontré una lista desplegable", reply)
+
+    async def test_expense_save_includes_monthly_balance_summary(self):
+        update, context, store = self.setup_context(
+            "gasto | Pan | Comida | 1 | 100 | Itaú\n"
+            "gasto | Agua | Comida | 1 | 50 | MercadoPago"
+        )
+        store.expense_balances.return_value = [
+            ("Octubre", "Itaú", "$ 12.500,00"),
+            ("Octubre", "MercadoPago", "$ 4.300,00"),
+        ]
+        await register(update, context)
+        reply = update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Guardados 2 movimientos", reply)
+        self.assertIn("Balance total (Octubre):\n- Itaú: $ 12.500,00\n- MercadoPago: $ 4.300,00", reply)
+
+    async def test_balance_read_error_still_confirms_save(self):
+        update, context, store = self.setup_context("gasto | Pan | Comida | 1 | 100 | Itaú")
+        store.expense_balances.side_effect = RuntimeError("Temporary read error")
+        with self.assertLogs("bot", level="WARNING"):
+            await register(update, context)
+        reply = update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Guardados 1 movimientos", reply)
 
 
 if __name__ == "__main__":

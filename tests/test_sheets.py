@@ -5,7 +5,19 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from messages import HEADERS, InputError, parse_message
-from sheets import LOG_HEADERS, LOG_SHEET, SheetsStore, cell_data, next_data_row, resolve_origin, suggest_shortcuts
+from sheets import (
+    CALENDAR_SHEET,
+    LOG_HEADERS,
+    LOG_SHEET,
+    SUMMARY_SHEET,
+    SheetsStore,
+    cell_data,
+    extract_balances,
+    next_data_row,
+    resolve_billing_month,
+    resolve_origin,
+    suggest_shortcuts,
+)
 
 
 class SheetTests(unittest.TestCase):
@@ -238,6 +250,85 @@ class SheetTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "Destino ambiguo: 'reservado'"):
             store.save(ambiguous, "123:51")
         store.book.batch_update.assert_not_called()
+
+    def test_resolve_billing_month_inclusive_bounds_and_formats(self):
+        calendar_text = [
+            ["Mes", "Inicio", "Fin"],
+            ["Agosto", "6/8", "2/9"],
+            ["Setiembre", "3/9", "7/10"],
+            ["Octubre", "8/10", "4/11"],
+            ["Noviembre", "5/11", "2/12"],
+            ["Diciembre", "3/12", "31/12"],
+        ]
+        cases = [
+            (date(2026, 8, 6), "Agosto"),
+            (date(2026, 9, 2), "Agosto"),
+            (date(2026, 9, 3), "Setiembre"),
+            (date(2026, 10, 7), "Setiembre"),
+            (date(2026, 10, 8), "Octubre"),
+            (date(2026, 11, 4), "Octubre"),
+            (date(2026, 11, 5), "Noviembre"),
+            (date(2026, 12, 2), "Noviembre"),
+            (date(2026, 12, 3), "Diciembre"),
+            (date(2026, 12, 31), "Diciembre"),
+            (date(2026, 8, 5), None),
+        ]
+        for target, expected in cases:
+            with self.subTest(target=target):
+                self.assertEqual(resolve_billing_month(target, calendar_text), expected)
+
+        # Fechas seriales de Sheets (incluso guardadas con otro año en la plantilla).
+        serial = lambda d: (d - date(1899, 12, 30)).days
+        calendar_serial = [
+            ["Mes", "Inicio", "Fin"],
+            ["Octubre", serial(date(2025, 10, 8)), serial(date(2025, 11, 4))],
+        ]
+        self.assertEqual(resolve_billing_month(date(2026, 10, 15), calendar_serial), "Octubre")
+
+    def test_extract_balances_supports_flat_and_merged_month_cells(self):
+        rows = [
+            ["Mes", "Cuenta", "Total anterior", "Total ingresos", "Total egresos", "Balance mensual", "Balance total"],
+            ["Octubre", "Itaú", "0", "1000", "200", "800", "$ 800,00"],
+            ["", "MercadoPago", "0", "500", "100", "400", "$ 400,00"],
+            ["Noviembre", "Itaú", "800", "0", "300", "-300", "$ 500,00"],
+        ]
+        balances = extract_balances(rows)
+        self.assertEqual(balances[("octubre", "itau")], "$ 800,00")
+        self.assertEqual(balances[("octubre", "mercadopago")], "$ 400,00")
+        self.assertEqual(balances[("noviembre", "itau")], "$ 500,00")
+
+    def test_expense_balances_reads_summary_for_involved_accounts_and_months(self):
+        store = self.make_store({
+            CALENDAR_SHEET: [
+                ["Mes", "Inicio", "Fin"],
+                ["Setiembre", "3/9", "7/10"],
+                ["Octubre", "8/10", "4/11"],
+            ],
+            SUMMARY_SHEET: [
+                ["Mes", "Cuenta", "Total anterior", "Total ingresos", "Total egresos", "Balance mensual", "Balance total"],
+                ["Setiembre", "Itaú", "0", "0", "0", "0", "$ 1.200,00"],
+                ["Octubre", "Itaú", "0", "0", "0", "0", "$ 950,00"],
+                ["Octubre", "MercadoPago", "0", "0", "0", "0", "$ 400,00"],
+            ],
+        })
+        store.sheets[CALENDAR_SHEET] = SimpleNamespace(id=5, row_count=100)
+        store.sheets[SUMMARY_SHEET] = SimpleNamespace(id=6, row_count=100)
+        movements = parse_message(
+            "gasto | Pan | Comida | 1 | 100 | Itaú | 01/10/2026\n"
+            "gasto | Leche | Comida | 1 | 100 | Itaú | 15/10/2026\n"
+            "gasto | Café | Comida | 1 | 50 | Itaú | 16/10/2026\n"
+            "gasto | Agua | Comida | 1 | 50 | MercadoPago | 20/10/2026\n"
+            "ingreso | Trabajo | Itaú | 500 | - | 20/10/2026",
+            date(2026, 10, 20),
+        )
+        self.assertEqual(
+            store.expense_balances(movements),
+            [
+                ("Setiembre", "Itaú", "$ 1.200,00"),
+                ("Octubre", "Itaú", "$ 950,00"),
+                ("Octubre", "MercadoPago", "$ 400,00"),
+            ],
+        )
 
     def test_empty_expense_quantity_does_not_write_column_d(self):
         store = self.make_store()
