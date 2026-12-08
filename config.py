@@ -20,6 +20,8 @@ class Config:
     credentials_file: Path
     credentials_info: dict | None
     timezone: ZoneInfo
+    webhook_url: str = ""
+    webhook_secret: str = ""
 
     @classmethod
     def load(cls) -> "Config":
@@ -57,4 +59,6 @@ class Config:
             filename if filename.is_absolute() else BASE_DIR / filename,
             info,
             timezone,
+            os.getenv("TELEGRAM_WEBHOOK_URL", "").strip(),
+            os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip(),
         )

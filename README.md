@@ -129,3 +129,42 @@ python3 -m unittest discover -s tests -v
 ```
 
 Las pruebas no necesitan tokens ni acceso a Telegram/Google. No compartas `.env` ni `credentials.json`: contienen secretos y están excluidos en `.gitignore`.
+
+## 4. Despliegue gratuito en PythonAnywhere (webhook)
+
+En el plan gratuito de PythonAnywhere no hay tareas *Always-on* para `run_polling()`, pero sí podés correr el bot 24/7 usando la web app gratuita con **webhook** (sin instalar dependencias extra):
+
+1. Subí o cloná el proyecto en `/home/TU_USUARIO/gastos_bot` junto con `credentials.json` y `.env`.
+2. En una consola Bash de PythonAnywhere, creá el entorno virtual e instalá dependencias:
+   ```bash
+   cd ~/gastos_bot
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install -r requirements.txt
+   ```
+3. Generá un secreto aleatorio para el webhook y agregá las dos variables al `.env`:
+   ```bash
+   python3 webhook.py generate-secret
+   ```
+   ```dotenv
+   TELEGRAM_WEBHOOK_URL=https://TU_USUARIO.pythonanywhere.com/webhook
+   TELEGRAM_WEBHOOK_SECRET=el_secreto_generado
+   ```
+4. En la pestaña **Web** de PythonAnywhere:
+   - Creá una app con **Manual configuration** (Python 3.10+).
+   - En **Virtualenv**, poné `/home/TU_USUARIO/gastos_bot/.venv`.
+   - Editá el **WSGI configuration file** y reemplazá su contenido por:
+     ```python
+     import sys
+
+     sys.path.insert(0, "/home/TU_USUARIO/gastos_bot")
+     from webhook import application
+     ```
+   - Hacé clic en **Reload** y comprobá que `https://TU_USUARIO.pythonanywhere.com/health` devuelva `ok`.
+5. En la consola Bash (con el `.venv` activo), registrá el webhook en Telegram:
+   ```bash
+   python3 webhook.py set
+   python3 webhook.py info
+   ```
+
+Recordá entrar cada 3 meses a la pestaña **Web** de PythonAnywhere para extender la app gratuita. Si alguna vez querés volver a correr `python3 bot.py` en local con polling, ejecutá primero `python3 webhook.py delete`.

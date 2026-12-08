@@ -7,6 +7,7 @@ from datetime import datetime
 
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.request import HTTPXRequest
 
 from config import Config
 from messages import (
@@ -277,6 +278,27 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error("Error del bot (%s)", type(context.error).__name__)
 
 
+def build_application(config: Config, store: SheetsStore, *, use_updater: bool = True) -> Application:
+    builder = Application.builder().token(config.telegram_token).concurrent_updates(False)
+    if not use_updater:
+        builder = builder.updater(None).request(
+            HTTPXRequest(connection_pool_size=8, connect_timeout=10.0, read_timeout=15.0)
+        )
+    app = builder.build()
+    app.bot_data.update(config=config, store=store, write_lock=asyncio.Lock())
+    app.add_handler(CommandHandler("id", identity))
+    app.add_handler(CommandHandler(["start", "help", "ayuda"], help_command))
+    app.add_handler(CommandHandler("cuentas", accounts_command))
+    app.add_handler(CommandHandler("resumen", summary_command))
+    app.add_handler(CommandHandler("ajuste", adjustment_command))
+    # Los comandos de registro pasan por el mismo parser que el texto normal.
+    app.add_handler(CommandHandler(["gasto", "egreso", "ingreso", "deuda"], register))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, register))
+    app.add_handler(MessageHandler(filters.ALL, unsupported))
+    app.add_error_handler(on_error)
+    return app
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     # HTTPX puede imprimir URLs que incluyen el token de Telegram.
@@ -295,18 +317,7 @@ def main() -> None:
             f"No se pudo conectar a Google Sheets ({type(exc).__name__}). "
             "Revisá las credenciales, las APIs habilitadas y el permiso de Editor sobre el documento."
         ) from None
-    app = Application.builder().token(config.telegram_token).concurrent_updates(False).build()
-    app.bot_data.update(config=config, store=store, write_lock=asyncio.Lock())
-    app.add_handler(CommandHandler("id", identity))
-    app.add_handler(CommandHandler(["start", "help", "ayuda"], help_command))
-    app.add_handler(CommandHandler("cuentas", accounts_command))
-    app.add_handler(CommandHandler("resumen", summary_command))
-    app.add_handler(CommandHandler("ajuste", adjustment_command))
-    # Los comandos de registro pasan por el mismo parser que el texto normal.
-    app.add_handler(CommandHandler(["gasto", "egreso", "ingreso", "deuda"], register))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, register))
-    app.add_handler(MessageHandler(filters.ALL, unsupported))
-    app.add_error_handler(on_error)
+    app = build_application(config, store)
     if not config.allowed_users:
         logger.warning("No hay usuarios autorizados. Obtené tu ID con /id y completá .env.")
     logger.info("Bot listo. Documento: %s", config.spreadsheet_name)
