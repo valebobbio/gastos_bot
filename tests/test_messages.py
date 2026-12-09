@@ -145,6 +145,35 @@ class MessageTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(InputError):
                 parse_adjustment_query(bad)
 
+    def test_semicolon_and_double_space_separators(self):
+        items = parse_message(
+            "gasto; Leche descremada; Alimentos; 2; 1500; Efectivo\n"
+            "gasto  Pan francés  Alimentos  -  2500  -\n"
+            "gasto  Café  Alimentos    1200  Itaú  01/10/2026\n"
+            "ingreso; Trabajo; Itaú; 850000; Sueldo mensual\n"
+            "ingreso  Venta bici  MercadoPago  120000  -  01/10/2026\n"
+            "deuda; Banco; Notebook; 600000; 6; 0; 15/11/2026\n"
+            "deuda  Juan Pérez  Préstamo personal  50000  0  0  -  01/10/2026",
+            TODAY,
+        )
+        self.assertEqual([item.sheet for item in items], [
+            "Egresos", "Egresos", "Egresos", "Ingresos", "Ingresos", "Deudas", "Deudas",
+        ])
+        self.assertEqual(items[0].values[0], "Leche descremada")
+        self.assertEqual(items[0].values[3], Decimal("2"))
+        self.assertEqual(items[1].values[0], "Pan francés")
+        self.assertIsNone(items[1].values[3])
+        self.assertEqual(items[1].values[6], "Itaú")
+        self.assertIsNone(items[2].values[3])
+        self.assertEqual(items[2].values[2], date(2026, 10, 1))
+        self.assertEqual(items[3].values[3], "Sueldo mensual")
+        self.assertEqual(items[4].values[0], "Venta bici")
+        self.assertEqual(items[4].values[1], "MercadoPago")
+        self.assertEqual(items[4].values[3], "")
+        self.assertEqual(items[5].values[1:4], ("Banco", "Notebook", Decimal("600000")))
+        self.assertEqual(items[6].values[1:3], ("Juan Pérez", "Préstamo personal"))
+        self.assertEqual(items[6].values[0], date(2026, 10, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

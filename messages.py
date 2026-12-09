@@ -8,7 +8,7 @@ from decimal import Decimal, InvalidOperation
 
 HELP_TEXT = """Registro de gastos, ingresos y deudas
 
-Cada línea es un movimiento. Separá los campos con |.
+Cada línea es un movimiento. Separá los campos con |, ; o doble espacio ("  ").
 Podés mezclar tipos en un mismo mensaje.
 
 Gasto:
@@ -204,8 +204,15 @@ def required(text: str, label: str) -> str:
     return text
 
 
+FIELD_SEPARATOR = re.compile(r"\s*[|;]\s*| {2}")
+
+
+def split_fields(line: str) -> list[str]:
+    return [part.strip() for part in FIELD_SEPARATOR.split(line.strip())]
+
+
 def parse_line(line: str, today: date) -> Movement:
-    parts = [part.strip() for part in line.split("|")]
+    parts = split_fields(line)
     kind = parts[0].lower().lstrip("/").split("@", 1)[0]
     sizes = {"gasto": 6, "egreso": 6, "ingreso": 5, "deuda": 7}
     if kind not in sizes:
