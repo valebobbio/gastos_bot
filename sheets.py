@@ -35,10 +35,6 @@ DROPDOWN_CACHE_TTL = 300.0
 CALENDAR_CACHE_TTL = 1800.0
 SUMMARY_SHEET = "Resumen"
 CALENDAR_SHEET = "Calendario_pagos"
-ACCOUNT_COLUMNS = {
-    "Egresos": (6, "G2", "Origen"),
-    "Ingresos": (1, "B2", "Destino"),
-}
 DROPDOWN_COLUMNS = {
     "Egresos": (
         (1, "B2", "Tipo", False),
@@ -47,6 +43,12 @@ DROPDOWN_COLUMNS = {
     "Ingresos": (
         (1, "B2", "Destino", True),
     ),
+}
+ACCOUNT_COLUMNS = {
+    sheet: col_index
+    for sheet, columns in DROPDOWN_COLUMNS.items()
+    for col_index, _, _, has_default in columns
+    if has_default
 }
 
 
@@ -269,26 +271,34 @@ class SummaryRow:
     total_balance: str
 
 
-def extract_summary_rows(rows: list[list]) -> list[SummaryRow]:
-    """Extrae filas completas (cols A..G) desde la hoja Resumen."""
-    items: list[SummaryRow] = []
+def _iter_summary_rows(rows: list[list]):
+    """Itera filas de Resumen propagando el mes (soporta celdas de mes combinadas)."""
     current_month = ""
     for row in rows[1:]:
         if not row:
             continue
-        padded = [str(row[i]).strip() if i < len(row) and row[i] is not None else "" for i in range(7)]
-        if padded[0]:
-            current_month = padded[0]
-        account = padded[1]
-        if current_month and account and any(padded[2:]):
+        raw_month = str(row[0]).strip() if row[0] is not None else ""
+        if raw_month:
+            current_month = raw_month
+        account = str(row[1]).strip() if len(row) > 1 and row[1] is not None else ""
+        if account:
+            yield current_month, account, row
+
+
+def extract_summary_rows(rows: list[list]) -> list[SummaryRow]:
+    """Extrae filas completas (cols A..G) desde la hoja Resumen."""
+    items: list[SummaryRow] = []
+    for current_month, account, row in _iter_summary_rows(rows):
+        cols = [str(row[i]).strip() if i < len(row) and row[i] is not None else "" for i in range(2, 7)]
+        if current_month and any(cols):
             items.append(SummaryRow(
                 month=current_month,
                 account=account,
-                previous_total=padded[2],
-                total_income=padded[3],
-                total_expenses=padded[4],
-                monthly_balance=padded[5],
-                total_balance=padded[6],
+                previous_total=cols[0],
+                total_income=cols[1],
+                total_expenses=cols[2],
+                monthly_balance=cols[3],
+                total_balance=cols[4],
             ))
     return items
 
@@ -323,18 +333,7 @@ def extract_numeric_balances(rows: list[list]) -> tuple[list[str], dict[tuple[st
     accounts: list[str] = []
     seen_accounts: set[str] = set()
     balances: dict[tuple[str, str], Decimal] = {}
-    current_month = ""
-    for row in rows[1:]:
-        if not row:
-            continue
-        raw_month = str(row[0]).strip() if row[0] is not None else ""
-        if raw_month:
-            current_month = raw_month
-        if len(row) < 2 or row[1] is None:
-            continue
-        account = str(row[1]).strip()
-        if not account:
-            continue
+    for current_month, account, row in _iter_summary_rows(rows):
         if account not in seen_accounts:
             seen_accounts.add(account)
             accounts.append(account)
@@ -360,42 +359,54 @@ def resolve_summary_months(query: str, available_months: list[str]) -> list[str]
     return matches
 
 
-def dropdown_options(metadata: dict) -> list[str] | None:
-    """Extrae las opciones de una regla ONE_OF_LIST desde metadata de una celda."""
+def _first_validation_condition(metadata: dict) -> dict:
     for sheet in metadata.get("sheets", []):
         for grid in sheet.get("data", []):
             for row in grid.get("rowData", []):
                 for cell in row.get("values", []):
                     condition = cell.get("dataValidation", {}).get("condition", {})
-                    if condition.get("type") == "ONE_OF_LIST":
-                        values = [
-                            item["userEnteredValue"]
-                            for item in condition.get("values", [])
-                            if "userEnteredValue" in item
-                        ]
-                        return values or None
-    return None
+                    if condition:
+                        return condition
+    return {}
+
+
+def dropdown_options(metadata: dict) -> list[str] | None:
+    """Extrae las opciones de una regla ONE_OF_LIST desde metadata de una celda."""
+    condition = _first_validation_condition(metadata)
+    if condition.get("type") != "ONE_OF_LIST":
+        return None
+    values = [
+        item["userEnteredValue"]
+        for item in condition.get("values", [])
+        if "userEnteredValue" in item
+    ]
+    return values or None
 
 
 def _dropdown_range(metadata: dict) -> str | None:
     """Extrae el rango referenciado si la regla es ONE_OF_RANGE."""
-    for sheet in metadata.get("sheets", []):
-        for grid in sheet.get("data", []):
-            for row in grid.get("rowData", []):
-                for cell in row.get("values", []):
-                    condition = cell.get("dataValidation", {}).get("condition", {})
-                    if condition.get("type") == "ONE_OF_RANGE":
-                        values = condition.get("values", [])
-                        if values and "userEnteredValue" in values[0]:
-                            return str(values[0]["userEnteredValue"]).lstrip("=").strip() or None
+    condition = _first_validation_condition(metadata)
+    if condition.get("type") != "ONE_OF_RANGE":
+        return None
+    values = condition.get("values", [])
+    if values and "userEnteredValue" in values[0]:
+        return str(values[0]["userEnteredValue"]).lstrip("=").strip() or None
     return None
+
+
+def _has_real_data(row: list) -> bool:
+    """True si la fila tiene algún valor distinto de vacío o fórmula precargada."""
+    return any(
+        value not in ("", None) and not (isinstance(value, str) and value.startswith("="))
+        for value in row
+    )
 
 
 def next_data_row(rows: list[list]) -> int:
     """Ignora las filas que únicamente contienen fórmulas precargadas."""
     last = 1
     for index, row in enumerate(rows[1:], 2):
-        if any(value not in ("", None) and not (isinstance(value, str) and value.startswith("=")) for value in row):
+        if _has_real_data(row):
             last = index
     return last + 1
 
@@ -639,11 +650,7 @@ class SheetsStore:
         display_indices = SHOW_FORMATS[sheet_name][1]
         non_empty: list[tuple[int, list[str]]] = []
         for row_number, raw_row in enumerate(formula_rows[1:], 2):
-            has_value = any(
-                value not in ("", None) and not (isinstance(value, str) and value.startswith("="))
-                for value in raw_row
-            )
-            if not has_value:
+            if not _has_real_data(raw_row):
                 continue
             fmt_row = formatted_rows[row_number - 1] if row_number - 1 < len(formatted_rows) else []
             fields = [

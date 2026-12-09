@@ -88,73 +88,118 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await send_text(update, HELP_TEXT)
 
 
+async def _send_dropdown_list(
+    update: Update,
+    fetch_fn,
+    *,
+    title: str,
+    empty_msg: str,
+    error_log: str,
+    error_msg: str,
+    default_value: str | None = None,
+    footer: str = "",
+) -> None:
+    try:
+        items = await asyncio.to_thread(fetch_fn)
+    except Exception as exc:
+        logger.error(error_log, type(exc).__name__)
+        await send_text(update, error_msg)
+        return
+    if not items:
+        await send_text(update, empty_msg)
+        return
+    lines = [title]
+    for item in items:
+        shortcuts = suggest_shortcuts(item, items)
+        suffix = " (por defecto)" if default_value and item == default_value else ""
+        lines.append(f"- {item}{suffix} → {', '.join(shortcuts)}" if shortcuts else f"- {item}{suffix}")
+    if footer:
+        lines.append(f"\n{footer}")
+    await send_text(update, "\n".join(lines))
+
+
 async def accounts_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await authorized(update, context):
         return
     store = context.application.bot_data["store"]
-    try:
-        origins = await asyncio.to_thread(store.expense_origins)
-    except Exception as exc:
-        logger.error("Error al leer cuentas en Sheets (%s)", type(exc).__name__)
-        await send_text(update, "No pude leer las cuentas desde Google Sheets.")
-        return
-    if not origins:
-        await send_text(update, "No encontré una lista desplegable de cuentas en Egresos!G2.")
-        return
-    lines = ["Cuentas disponibles (Origen en Egresos / Destino en Ingresos):"]
-    for origin in origins:
-        shortcuts = suggest_shortcuts(origin, origins)
-        suffix = " (por defecto)" if origin == DEFAULT_ACCOUNT else ""
-        if shortcuts:
-            lines.append(f"- {origin}{suffix} → {', '.join(shortcuts)}")
-        else:
-            lines.append(f"- {origin}{suffix}")
-    lines.append(f"\nSi dejás el campo vacío o con -, se usa {DEFAULT_ACCOUNT}.")
-    await send_text(update, "\n".join(lines))
+    await _send_dropdown_list(
+        update,
+        store.expense_origins,
+        title="Cuentas disponibles (Origen en Egresos / Destino en Ingresos):",
+        empty_msg="No encontré una lista desplegable de cuentas en Egresos!G2.",
+        error_log="Error al leer cuentas en Sheets (%s)",
+        error_msg="No pude leer las cuentas desde Google Sheets.",
+        default_value=DEFAULT_ACCOUNT,
+        footer=f"Si dejás el campo vacío o con -, se usa {DEFAULT_ACCOUNT}.",
+    )
 
 
 async def types_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await authorized(update, context):
         return
     store = context.application.bot_data["store"]
-    try:
-        types = await asyncio.to_thread(store.expense_types)
-    except Exception as exc:
-        logger.error("Error al leer tipos en Sheets (%s)", type(exc).__name__)
-        await send_text(update, "No pude leer los tipos desde Google Sheets.")
-        return
-    if not types:
-        await send_text(update, "No encontré una lista desplegable de tipos en Egresos!B2.")
-        return
-    lines = ["Tipos disponibles para Egresos:"]
-    for item in types:
-        shortcuts = suggest_shortcuts(item, types)
-        if shortcuts:
-            lines.append(f"- {item} → {', '.join(shortcuts)}")
-        else:
-            lines.append(f"- {item}")
-    await send_text(update, "\n".join(lines))
+    await _send_dropdown_list(
+        update,
+        store.expense_types,
+        title="Tipos disponibles para Egresos:",
+        empty_msg="No encontré una lista desplegable de tipos en Egresos!B2.",
+        error_log="Error al leer tipos en Sheets (%s)",
+        error_msg="No pude leer los tipos desde Google Sheets.",
+    )
+
+
+def _format_balance_groups(entries: list[tuple[str, str, str]], *, separator: str = "\n\n") -> str:
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    for month_name, account, balance in entries:
+        grouped.setdefault(month_name, []).append((account, balance))
+    sections = []
+    for month_name, items in grouped.items():
+        lines = [f"Balance total ({month_name}):"]
+        lines.extend(f"- {account}: {balance}" for account, balance in items)
+        sections.append("\n".join(lines))
+    return separator.join(sections)
+
+
+def _format_resolved_changes(
+    original_types: list[str],
+    resolved_types: list[str],
+    original_accounts: list[str],
+    resolved_accounts: list[str],
+) -> str:
+    def diff_list(before_list: list[str], after_list: list[str]) -> list[str]:
+        return list(dict.fromkeys(
+            f"{before} → {after}"
+            for before, after in zip(before_list, after_list)
+            if before != after
+        ))
+
+    extra = ""
+    type_changes = diff_list(original_types, resolved_types)
+    account_changes = diff_list(original_accounts, resolved_accounts)
+    if type_changes:
+        extra += "\nTipos resueltos: " + ", ".join(type_changes)
+    if account_changes:
+        extra += "\nCuentas resueltas: " + ", ".join(account_changes)
+    return extra
 
 
 def format_summary_rows(rows: list[SummaryRow], *, detailed: bool = False) -> str:
+    if not detailed:
+        return _format_balance_groups([(row.month, row.account, row.total_balance) for row in rows])
     grouped: dict[str, list[SummaryRow]] = {}
     for row in rows:
         grouped.setdefault(row.month, []).append(row)
     sections = []
     for month_name, items in grouped.items():
-        if not detailed:
-            lines = [f"Balance total ({month_name}):"]
-            lines.extend(f"- {item.account}: {item.total_balance}" for item in items)
-        else:
-            lines = [f"Resumen completo ({month_name}):"]
-            for item in items:
-                lines.append(f"- {item.account}")
-                lines.append(
-                    f"  Anterior: {item.previous_total} | Ingresos: {item.total_income} | Egresos: {item.total_expenses}"
-                )
-                lines.append(
-                    f"  Mensual: {item.monthly_balance} | Balance total: {item.total_balance}"
-                )
+        lines = [f"Resumen completo ({month_name}):"]
+        for item in items:
+            lines.append(f"- {item.account}")
+            lines.append(
+                f"  Anterior: {item.previous_total} | Ingresos: {item.total_income} | Egresos: {item.total_expenses}"
+            )
+            lines.append(
+                f"  Mensual: {item.monthly_balance} | Balance total: {item.total_balance}"
+            )
         sections.append("\n".join(lines))
     return "\n\n".join(sections)
 
@@ -175,21 +220,6 @@ async def _handle_summary(update: Update, context: ContextTypes.DEFAULT_TYPE, qu
     await send_text(update, format_summary_rows(rows, detailed=query.detailed))
 
 
-async def summary_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await authorized(update, context):
-        return
-    message = update.effective_message
-    if not message or not message.text:
-        return
-    try:
-        query = parse_summary_query(message.text)
-    except InputError as exc:
-        await send_text(update, str(exc))
-        return
-    if query is not None:
-        await _handle_summary(update, context, query)
-
-
 async def _append_expense_balances(reply: str, store: SheetsStore, movements: list) -> str:
     if not any(movement.sheet == "Egresos" for movement in movements):
         return reply
@@ -200,15 +230,7 @@ async def _append_expense_balances(reply: str, store: SheetsStore, movements: li
         balances = []
     if not balances:
         return reply
-    grouped_balances: dict[str, list[tuple[str, str]]] = {}
-    for month_name, account, balance in balances:
-        grouped_balances.setdefault(month_name, []).append((account, balance))
-    sections = []
-    for month_name, items in grouped_balances.items():
-        lines = [f"Balance total ({month_name}):"]
-        lines.extend(f"- {account}: {balance}" for account, balance in items)
-        sections.append("\n".join(lines))
-    return reply + "\n\n" + "\n".join(sections)
+    return reply + "\n\n" + _format_balance_groups(balances, separator="\n")
 
 
 async def _handle_adjustment(update: Update, context: ContextTypes.DEFAULT_TYPE, query: AdjustmentQuery) -> None:
@@ -241,21 +263,6 @@ async def _handle_adjustment(update: Update, context: ContextTypes.DEFAULT_TYPE,
     await send_text(update, reply)
 
 
-async def adjustment_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await authorized(update, context):
-        return
-    message = update.effective_message
-    if not message or not message.text:
-        return
-    try:
-        query = parse_adjustment_query(message.text)
-    except InputError as exc:
-        await send_text(update, str(exc))
-        return
-    if query is not None:
-        await _handle_adjustment(update, context, query)
-
-
 async def _handle_show(update: Update, context: ContextTypes.DEFAULT_TYPE, query: ShowQuery) -> None:
     store = context.application.bot_data["store"]
     try:
@@ -281,21 +288,6 @@ async def _handle_show(update: Update, context: ContextTypes.DEFAULT_TYPE, query
         await send_text(update, "\n".join(body_lines), repeat_header=header)
 
 
-async def show_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await authorized(update, context):
-        return
-    message = update.effective_message
-    if not message or not message.text:
-        return
-    try:
-        query = parse_show_query(message.text)
-    except InputError as exc:
-        await send_text(update, str(exc))
-        return
-    if query is not None:
-        await _handle_show(update, context, query)
-
-
 async def _handle_row_edits(update: Update, context: ContextTypes.DEFAULT_TYPE, sheet: str) -> None:
     config = context.application.bot_data["config"]
     store = context.application.bot_data["store"]
@@ -306,12 +298,12 @@ async def _handle_row_edits(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     except InputError as exc:
         await send_text(update, str(exc))
         return
+    account_col = ACCOUNT_COLUMNS.get(sheet)
     original_types = [
         str(edit.updates[1])
         for edit in edits
         if edit.sheet == "Egresos" and edit.updates.get(1) is not None
     ]
-    account_col = ACCOUNT_COLUMNS[sheet][0] if sheet in ACCOUNT_COLUMNS else None
     original_accounts = [
         str(edit.updates[account_col])
         for edit in edits
@@ -334,31 +326,18 @@ async def _handle_row_edits(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         await send_text(update, "Este mensaje ya estaba aplicado; no se duplicó.")
         return
     row_list = ", ".join(str(edit.row) for edit in edits)
-    reply = f"Actualizadas {len(edits)} fila(s) en {sheet} ({row_list})."
     resolved_types = [
         str(edit.updates[1])
         for edit in edits
         if edit.sheet == "Egresos" and edit.updates.get(1) is not None
     ]
-    type_changes = list(dict.fromkeys(
-        f"{before} → {after}"
-        for before, after in zip(original_types, resolved_types)
-        if before != after
-    ))
     resolved_accounts = [
         str(edit.updates[account_col])
         for edit in edits
         if account_col is not None and edit.updates.get(account_col) is not None
     ]
-    account_changes = list(dict.fromkeys(
-        f"{before} → {after}"
-        for before, after in zip(original_accounts, resolved_accounts)
-        if before != after
-    ))
-    if type_changes:
-        reply += "\nTipos resueltos: " + ", ".join(type_changes)
-    if account_changes:
-        reply += "\nCuentas resueltas: " + ", ".join(account_changes)
+    reply = f"Actualizadas {len(edits)} fila(s) en {sheet} ({row_list})."
+    reply += _format_resolved_changes(original_types, resolved_types, original_accounts, resolved_accounts)
     await send_text(update, reply)
 
 
@@ -410,7 +389,7 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     key = f"{update.effective_chat.id}:{message.message_id}"
     original_types = [movement.values[1] for movement in movements if movement.sheet == "Egresos"]
     original_accounts = [
-        movement.values[ACCOUNT_COLUMNS[movement.sheet][0]]
+        movement.values[ACCOUNT_COLUMNS[movement.sheet]]
         for movement in movements
         if movement.sheet in ACCOUNT_COLUMNS
     ]
@@ -434,26 +413,13 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     counts = Counter(movement.sheet for movement in movements)
     details = ", ".join(f"{sheet}: {count}" for sheet, count in counts.items())
     resolved_types = [movement.values[1] for movement in movements if movement.sheet == "Egresos"]
-    type_changes = list(dict.fromkeys(
-        f"{before} → {after}"
-        for before, after in zip(original_types, resolved_types)
-        if before != after
-    ))
     resolved_accounts = [
-        movement.values[ACCOUNT_COLUMNS[movement.sheet][0]]
+        movement.values[ACCOUNT_COLUMNS[movement.sheet]]
         for movement in movements
         if movement.sheet in ACCOUNT_COLUMNS
     ]
-    changes = list(dict.fromkeys(
-        f"{before} → {after}"
-        for before, after in zip(original_accounts, resolved_accounts)
-        if before != after
-    ))
     reply = f"Guardados {len(movements)} movimientos en {config.spreadsheet_name}.\n{details}"
-    if type_changes:
-        reply += "\nTipos resueltos: " + ", ".join(type_changes)
-    if changes:
-        reply += "\nCuentas resueltas: " + ", ".join(changes)
+    reply += _format_resolved_changes(original_types, resolved_types, original_accounts, resolved_accounts)
     reply = await _append_expense_balances(reply, store, movements)
     await send_text(update, reply)
 
@@ -479,11 +445,8 @@ def build_application(config: Config, store: SheetsStore, *, use_updater: bool =
     app.add_handler(CommandHandler(["start", "help", "ayuda"], help_command))
     app.add_handler(CommandHandler("cuentas", accounts_command))
     app.add_handler(CommandHandler("tipos", types_command))
-    app.add_handler(CommandHandler("resumen", summary_command))
-    app.add_handler(CommandHandler("ajuste", adjustment_command))
-    app.add_handler(CommandHandler("mostrar", show_command))
-    # Los comandos de registro pasan por el mismo parser que el texto normal.
-    app.add_handler(CommandHandler(["gasto", "egreso", "ingreso", "deuda"], register))
+    # Todos los comandos de consulta/edición/registro pasan por el mismo despachador.
+    app.add_handler(CommandHandler(["resumen", "ajuste", "mostrar", "gasto", "egreso", "ingreso", "deuda"], register))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, register))
     app.add_handler(MessageHandler(filters.ALL, unsupported))
     app.add_error_handler(on_error)

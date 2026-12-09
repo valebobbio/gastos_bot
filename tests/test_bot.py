@@ -10,11 +10,8 @@ import bot
 from bot import (
     _split_chunks,
     accounts_command,
-    adjustment_command,
     identity,
     register,
-    show_command,
-    summary_command,
     types_command,
 )
 from messages import InputError, Movement, format_show_header
@@ -165,7 +162,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         store2.query_summary.return_value = [
             SummaryRow("Diciembre", "Itaú", "$ 400", "$ 1.000", "$ 200", "$ 800", "$ 1.200"),
         ]
-        await summary_command(update2, context2)
+        await register(update2, context2)
         reply2 = update2.effective_message.reply_text.call_args.args[0]
         self.assertIn("Resumen completo (Diciembre):", reply2)
         self.assertIn("Anterior: $ 400 | Ingresos: $ 1.000 | Egresos: $ 200", reply2)
@@ -187,7 +184,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         update2, context2, store2 = self.setup_context("/ajuste mp 5000")
         created2 = Movement("Egresos", ("Ajuste", "Otros", date(2026, 12, 8), None, Decimal("-500.00"), None, "MercadoPago"))
         store2.save_adjustment.return_value = (True, created2)
-        await adjustment_command(update2, context2)
+        await register(update2, context2)
         reply2 = update2.effective_message.reply_text.call_args.args[0]
         self.assertIn("Cuenta: MercadoPago | Ajuste: -500.00", reply2)
 
@@ -229,7 +226,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             (4, ["Café", "Alimentos", "", "200", "MercadoPago", "02/10/2026"]),
             (5, ["Bondi", "Transporte", "2", "50", "Efectivo", "03/10/2026"]),
         ]
-        await show_command(update, context)
+        await register(update, context)
         shown_text = update.effective_message.reply_text.call_args.args[0]
         self.assertTrue(shown_text.startswith(format_show_header("Egresos")))
         self.assertIn("4- Café | Alimentos |  | 200 | MercadoPago | 02/10/2026", shown_text)

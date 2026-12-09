@@ -61,12 +61,39 @@ SHOW_FORMATS = {
     "Deudas": ("Acreedor | Descripción | Total | Cuotas | Cuotas pagadas | Vencimiento | Fecha", (1, 2, 3, 4, 5, 8, 0)),
 }
 DEFAULT_ACCOUNT = "Itaú"
-DEFAULT_EXPENSE_ORIGIN = DEFAULT_ACCOUNT
 DEFAULT_SHOW_COUNT = 5
 
 
 class InputError(ValueError):
     """Error de entrada que puede mostrarse al usuario."""
+
+
+def _extract_command_tokens(text: str, expected: str) -> list[str] | None:
+    """Devuelve los tokens de un comando de una línea (sin | ni ;) si coincide con `expected`."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != 1 or "|" in lines[0] or ";" in lines[0]:
+        return None
+    raw_tokens = lines[0].split()
+    command = raw_tokens[0].lower().lstrip("/").split("@", 1)[0]
+    return raw_tokens if command == expected else None
+
+
+def _parse_multiline(text: str, parse_item, *, empty_msg: str, limit_msg: str, error_header: str) -> list:
+    lines = [(i, line.strip()) for i, line in enumerate(text.splitlines(), 1) if line.strip()]
+    if not lines:
+        raise InputError(empty_msg)
+    if len(lines) > 50:
+        raise InputError(limit_msg)
+    items = []
+    errors = []
+    for index, line in lines:
+        try:
+            items.append(parse_item(line))
+        except InputError as exc:
+            errors.append(f"Línea {index}: {exc}")
+    if errors:
+        raise InputError(f"{error_header}\n" + "\n".join(errors))
+    return items
 
 
 @dataclass(frozen=True)
@@ -79,21 +106,15 @@ class SummaryQuery:
 
 def parse_summary_query(text: str) -> SummaryQuery | None:
     """Parsea 'resumen ...' o '/resumen ...'. Devuelve None si el texto no es un resumen."""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(lines) != 1 or "|" in lines[0]:
-        return None
-    raw_tokens = lines[0].split()
-    command = raw_tokens[0].lower().lstrip("/").split("@", 1)[0]
-    if command != "resumen":
+    raw_tokens = _extract_command_tokens(text, "resumen")
+    if raw_tokens is None:
         return None
 
     detailed = False
     month: str | None = None
     month_explicit = False
     rest: list[str] = []
-    idx = 1
-    while idx < len(raw_tokens):
-        token = raw_tokens[idx]
+    for token in raw_tokens[1:]:
         lower = token.lower()
         if lower == "-c":
             detailed = True
@@ -107,7 +128,6 @@ def parse_summary_query(text: str) -> SummaryQuery | None:
             month_explicit = True
         else:
             rest.append(token)
-        idx += 1
     return SummaryQuery(tuple(rest), month=month, month_explicit=month_explicit, detailed=detailed)
 
 
@@ -119,12 +139,8 @@ class AdjustmentQuery:
 
 def parse_adjustment_query(text: str) -> AdjustmentQuery | None:
     """Parsea 'ajuste <cuenta> <monto>' o '/ajuste <cuenta> <monto>'."""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(lines) != 1 or "|" in lines[0]:
-        return None
-    raw_tokens = lines[0].split()
-    command = raw_tokens[0].lower().lstrip("/").split("@", 1)[0]
-    if command != "ajuste":
+    raw_tokens = _extract_command_tokens(text, "ajuste")
+    if raw_tokens is None:
         return None
     if len(raw_tokens) < 3:
         raise InputError("Uso: ajuste <cuenta> <monto> (ejemplo: ajuste ita 15000).")
@@ -161,12 +177,8 @@ def _resolve_sheet_name(raw: str) -> str:
 
 def parse_show_query(text: str) -> ShowQuery | None:
     """Parsea 'mostrar [hoja|-] [número|-]' o '/mostrar ...'."""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(lines) != 1 or "|" in lines[0] or ";" in lines[0]:
-        return None
-    raw_tokens = lines[0].split()
-    command = raw_tokens[0].lower().lstrip("/").split("@", 1)[0]
-    if command != "mostrar":
+    raw_tokens = _extract_command_tokens(text, "mostrar")
+    if raw_tokens is None:
         return None
     if len(raw_tokens) == 1:
         sheet_raw, count_raw = "-", "-"
@@ -280,21 +292,13 @@ def parse_row_edit_line(line: str, sheet: str, today: date) -> RowEdit:
 
 
 def parse_row_edits(text: str, sheet: str, today: date) -> list[RowEdit]:
-    lines = [(i, line.strip()) for i, line in enumerate(text.splitlines(), 1) if line.strip()]
-    if not lines:
-        raise InputError(f"Indicá al menos una fila a editar: <fila>- {SHOW_FORMATS[sheet][0]}")
-    if len(lines) > 50:
-        raise InputError("El máximo es 50 ediciones por mensaje.")
-    edits = []
-    errors = []
-    for index, line in lines:
-        try:
-            edits.append(parse_row_edit_line(line, sheet, today))
-        except InputError as exc:
-            errors.append(f"Línea {index}: {exc}")
-    if errors:
-        raise InputError("No se modificó ninguna fila.\n" + "\n".join(errors))
-    return edits
+    return _parse_multiline(
+        text,
+        lambda line: parse_row_edit_line(line, sheet, today),
+        empty_msg=f"Indicá al menos una fila a editar: <fila>- {SHOW_FORMATS[sheet][0]}",
+        limit_msg="El máximo es 50 ediciones por mensaje.",
+        error_header="No se modificó ninguna fila.",
+    )
 
 
 @dataclass(frozen=True)
@@ -423,18 +427,10 @@ def parse_line(line: str, today: date) -> Movement:
 
 
 def parse_message(text: str, today: date) -> list[Movement]:
-    lines = [(i, line.strip()) for i, line in enumerate(text.splitlines(), 1) if line.strip()]
-    if not lines:
-        raise InputError("Enviá al menos un movimiento. Consultá /ayuda.")
-    if len(lines) > 50:
-        raise InputError("El máximo es 50 movimientos por mensaje.")
-    movements = []
-    errors = []
-    for index, line in lines:
-        try:
-            movements.append(parse_line(line, today))
-        except InputError as exc:
-            errors.append(f"Línea {index}: {exc}")
-    if errors:
-        raise InputError("No se guardó ningún movimiento.\n" + "\n".join(errors))
-    return movements
+    return _parse_multiline(
+        text,
+        lambda line: parse_line(line, today),
+        empty_msg="Enviá al menos un movimiento. Consultá /ayuda.",
+        limit_msg="El máximo es 50 movimientos por mensaje.",
+        error_header="No se guardó ningún movimiento.",
+    )
