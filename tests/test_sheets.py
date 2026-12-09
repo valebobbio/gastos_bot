@@ -4,7 +4,14 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from messages import HEADERS, InputError, parse_adjustment_query, parse_message, parse_summary_query
+from messages import (
+    HEADERS,
+    InputError,
+    parse_adjustment_query,
+    parse_message,
+    parse_row_edits,
+    parse_summary_query,
+)
 from sheets import (
     CALENDAR_SHEET,
     LOG_HEADERS,
@@ -489,6 +496,60 @@ class SheetTests(unittest.TestCase):
         self.assertIn("Tipo inválido: 'xyz'", str(ctx.exception))
         self.assertNotIn("Itaú", str(ctx.exception))
         store.book.batch_update.assert_not_called()
+
+    def test_last_rows_returns_last_non_empty_rows_in_edit_order(self):
+        store = self.make_store({
+            "Egresos": [
+                HEADERS["Egresos"],
+                ["Pan", "Alimentos", "01/10/2026", "1", "100", "=IF(D2=0;E2;D2*E2)", "Itaú"],
+                ["", "", "", "", "", "=IF(D3=0;E3;D3*E3)", ""],
+                ["Café", "Alimentos", "02/10/2026", "", "200", "=IF(D4=0;E4;D4*E4)", "MercadoPago"],
+                ["Bondi", "Transporte", "03/10/2026", "2", "50", "=IF(D5=0;E5;D5*E5)", "Efectivo"],
+            ],
+        })
+        rows = store.last_rows("Egresos", 2)
+        self.assertEqual(rows, [
+            (4, ["Café", "Alimentos", "", "200", "MercadoPago", "02/10/2026"]),
+            (5, ["Bondi", "Transporte", "2", "50", "Efectivo", "03/10/2026"]),
+        ])
+
+    def test_apply_edits_only_updates_specified_cells_and_resolves_dropdowns(self):
+        store = self.make_store()
+        properties_metadata = store.book.fetch_sheet_metadata.return_value
+        type_validation = {"sheets": [{"data": [{"rowData": [{"values": [{
+            "dataValidation": {
+                "condition": {
+                    "type": "ONE_OF_LIST",
+                    "values": [{"userEnteredValue": "Alimentos"}, {"userEnteredValue": "Transporte"}],
+                }
+            }
+        }]}]}]}]}
+
+        def metadata_side_effect(params):
+            if params.get("ranges") == ["'Egresos'!B2"]:
+                return type_validation
+            return properties_metadata
+
+        store.book.fetch_sheet_metadata.side_effect = metadata_side_effect
+
+        edits = parse_row_edits("4- | tra | - | 250 | |", "Egresos", date(2026, 10, 2))
+        self.assertTrue(store.apply_edits(edits, "123:90"))
+        requests = store.book.batch_update.call_args.args[0]["requests"]
+        expense_updates = [
+            req["updateCells"]
+            for req in requests
+            if "updateCells" in req and req["updateCells"]["start"]["sheetId"] == store.sheets["Egresos"].id
+        ]
+        # Solo columnas 1 (Tipo), 3 (Cantidad -> vaciar), 4 (Precio unitario)
+        self.assertEqual([u["start"] for u in expense_updates], [
+            {"sheetId": 1, "rowIndex": 3, "columnIndex": 1},
+            {"sheetId": 1, "rowIndex": 3, "columnIndex": 3},
+            {"sheetId": 1, "rowIndex": 3, "columnIndex": 4},
+        ])
+        self.assertEqual(expense_updates[0]["rows"][0]["values"][0]["userEnteredValue"], {"stringValue": "Transporte"})
+        self.assertEqual(expense_updates[1]["rows"][0]["values"][0], {})
+        self.assertEqual(expense_updates[1]["fields"], "userEnteredValue")
+        self.assertEqual(expense_updates[2]["rows"][0]["values"][0]["userEnteredValue"], {"numberValue": 250.0})
 
     def test_empty_expense_quantity_does_not_write_column_d(self):
         store = self.make_store()

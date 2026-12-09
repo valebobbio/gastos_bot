@@ -15,9 +15,14 @@ from messages import (
     DEFAULT_ACCOUNT,
     HELP_TEXT,
     InputError,
+    ShowQuery,
     SummaryQuery,
+    extract_show_sheet,
+    format_show_header,
     parse_adjustment_query,
     parse_message,
+    parse_row_edits,
+    parse_show_query,
     parse_summary_query,
 )
 from sheets import ACCOUNT_COLUMNS, SheetLayoutError, SheetsStore, SummaryRow, suggest_shortcuts
@@ -225,15 +230,118 @@ async def adjustment_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await _handle_adjustment(update, context, query)
 
 
-async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _handle_show(update: Update, context: ContextTypes.DEFAULT_TYPE, query: ShowQuery) -> None:
+    store = context.application.bot_data["store"]
+    try:
+        rows = await asyncio.to_thread(store.last_rows, query.sheet, query.count)
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return
+    except Exception as exc:
+        logger.error("Error al leer filas en Sheets (%s)", type(exc).__name__)
+        await send_text(update, "No pude leer las filas desde Google Sheets.")
+        return
+    if not rows:
+        await send_text(update, f"No hay filas con datos en {query.sheet}.")
+        return
+    lines = [format_show_header(query.sheet)]
+    for row_number, fields in rows:
+        lines.append(f"{row_number}- " + " | ".join(fields))
+    await send_text(update, "\n".join(lines))
+
+
+async def show_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await authorized(update, context):
         return
     message = update.effective_message
     if not message or not message.text:
         return
     try:
+        query = parse_show_query(message.text)
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return
+    if query is not None:
+        await _handle_show(update, context, query)
+
+
+async def _handle_row_edits(update: Update, context: ContextTypes.DEFAULT_TYPE, sheet: str) -> None:
+    config = context.application.bot_data["config"]
+    store = context.application.bot_data["store"]
+    message = update.effective_message
+    today = datetime.now(config.timezone).date()
+    try:
+        edits = parse_row_edits(message.text, sheet, today)
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return
+    original_types = [
+        str(edit.updates[1]) for edit in edits if edit.sheet == "Egresos" and 1 in edit.updates
+    ]
+    account_col = ACCOUNT_COLUMNS[sheet][0] if sheet in ACCOUNT_COLUMNS else None
+    original_accounts = [
+        str(edit.updates[account_col])
+        for edit in edits
+        if account_col is not None and account_col in edit.updates
+    ]
+    key = f"{update.effective_chat.id}:{message.message_id}"
+    try:
+        async with context.application.bot_data["write_lock"]:
+            saved = await asyncio.to_thread(store.apply_edits, edits, key)
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return
+    except Exception as exc:
+        logger.error("Error al editar filas en Sheets (%s)", type(exc).__name__)
+        await send_text(update,
+            "No pude confirmar la edición en Google Sheets. Revisá el documento antes de reenviar."
+        )
+        return
+    if not saved:
+        await send_text(update, "Este mensaje ya estaba aplicado; no se duplicó.")
+        return
+    row_list = ", ".join(str(edit.row) for edit in edits)
+    reply = f"Actualizadas {len(edits)} fila(s) en {sheet} ({row_list})."
+    resolved_types = [
+        str(edit.updates[1]) for edit in edits if edit.sheet == "Egresos" and 1 in edit.updates
+    ]
+    type_changes = list(dict.fromkeys(
+        f"{before} → {after}"
+        for before, after in zip(original_types, resolved_types)
+        if before != after
+    ))
+    resolved_accounts = [
+        str(edit.updates[account_col])
+        for edit in edits
+        if account_col is not None and account_col in edit.updates
+    ]
+    account_changes = list(dict.fromkeys(
+        f"{before} → {after}"
+        for before, after in zip(original_accounts, resolved_accounts)
+        if before != after
+    ))
+    if type_changes:
+        reply += "\nTipos resueltos: " + ", ".join(type_changes)
+    if account_changes:
+        reply += "\nCuentas resueltas: " + ", ".join(account_changes)
+    await send_text(update, reply)
+
+
+async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await authorized(update, context):
+        return
+    message = update.effective_message
+    if not message or not message.text:
+        return
+    reply_to = getattr(message, "reply_to_message", None)
+    reply_sheet = extract_show_sheet(reply_to.text) if reply_to and getattr(reply_to, "text", None) else None
+    if reply_sheet is not None:
+        await _handle_row_edits(update, context, reply_sheet)
+        return
+    try:
         summary_query = parse_summary_query(message.text)
         adjustment_query = None if summary_query is not None else parse_adjustment_query(message.text)
+        show_query = None if (summary_query is not None or adjustment_query is not None) else parse_show_query(message.text)
     except InputError as exc:
         await send_text(update, str(exc))
         return
@@ -242,6 +350,9 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if adjustment_query is not None:
         await _handle_adjustment(update, context, adjustment_query)
+        return
+    if show_query is not None:
+        await _handle_show(update, context, show_query)
         return
     config = context.application.bot_data["config"]
     try:
@@ -324,6 +435,7 @@ def build_application(config: Config, store: SheetsStore, *, use_updater: bool =
     app.add_handler(CommandHandler("tipos", types_command))
     app.add_handler(CommandHandler("resumen", summary_command))
     app.add_handler(CommandHandler("ajuste", adjustment_command))
+    app.add_handler(CommandHandler("mostrar", show_command))
     # Los comandos de registro pasan por el mismo parser que el texto normal.
     app.add_handler(CommandHandler(["gasto", "egreso", "ingreso", "deuda"], register))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, register))

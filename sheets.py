@@ -11,7 +11,16 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 from config import Config
-from messages import AdjustmentQuery, DEFAULT_ACCOUNT, HEADERS, InputError, Movement, SummaryQuery
+from messages import (
+    AdjustmentQuery,
+    DEFAULT_ACCOUNT,
+    HEADERS,
+    InputError,
+    Movement,
+    RowEdit,
+    SHOW_FORMATS,
+    SummaryQuery,
+)
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -512,6 +521,106 @@ class SheetsStore:
 
     def expense_types(self) -> list[str] | None:
         return self._dropdown_for("Egresos", "B2")
+
+    def last_rows(self, sheet_name: str, count: int) -> list[tuple[int, list[str]]]:
+        """Devuelve las últimas `count` filas con valor de `sheet_name` en formato de edición."""
+        if sheet_name not in SHOW_FORMATS or sheet_name not in self.sheets:
+            raise InputError(f"Hoja no disponible: {sheet_name}.")
+        col_end = chr(64 + len(HEADERS[sheet_name]))
+        target_range = f"{quote_sheet(sheet_name)}!A:{col_end}"
+        formula_rows = self.book.values_batch_get(
+            [target_range], params={"valueRenderOption": "FORMULA"},
+        )["valueRanges"][0].get("values", [])
+        formatted_rows = self.book.values_batch_get(
+            [target_range], params={"valueRenderOption": "FORMATTED_VALUE"},
+        )["valueRanges"][0].get("values", [])
+        display_indices = SHOW_FORMATS[sheet_name][1]
+        non_empty: list[tuple[int, list[str]]] = []
+        for row_number, raw_row in enumerate(formula_rows[1:], 2):
+            has_value = any(
+                value not in ("", None) and not (isinstance(value, str) and value.startswith("="))
+                for value in raw_row
+            )
+            if not has_value:
+                continue
+            fmt_row = formatted_rows[row_number - 1] if row_number - 1 < len(formatted_rows) else []
+            fields = [
+                str(fmt_row[col]).strip() if col < len(fmt_row) and fmt_row[col] is not None else ""
+                for col in display_indices
+            ]
+            non_empty.append((row_number, fields))
+        return non_empty[-count:]
+
+    def apply_edits(self, edits: list[RowEdit], message_key: str) -> bool:
+        """Modifica únicamente las celdas indicadas en cada RowEdit de forma atómica."""
+        if not edits:
+            return False
+        sheet_names = list(dict.fromkeys(edit.sheet for edit in edits))
+        cached_dropdowns: dict[tuple[str, str], list[str] | None] = {}
+        for sheet_name in sheet_names:
+            for col_index, cell_ref, label, has_default in DROPDOWN_COLUMNS.get(sheet_name, ()):
+                if not any(edit.sheet == sheet_name and col_index in edit.updates for edit in edits):
+                    continue
+                allowed = self._dropdown_for(sheet_name, cell_ref)
+                if not allowed and sheet_name == "Ingresos" and cell_ref == "B2":
+                    if ("Egresos", "G2") not in cached_dropdowns:
+                        cached_dropdowns[("Egresos", "G2")] = self.expense_origins()
+                    allowed = cached_dropdowns[("Egresos", "G2")]
+                cached_dropdowns[(sheet_name, cell_ref)] = allowed
+                if not allowed:
+                    continue
+                default_hint = DEFAULT_ACCOUNT if has_default else None
+                for edit in edits:
+                    if edit.sheet == sheet_name and col_index in edit.updates:
+                        raw_val = str(edit.updates[col_index])
+                        edit.updates[col_index] = resolve_origin(
+                            raw_val, allowed, label=label, default_hint=default_hint,
+                        )
+
+        log_rows = self.book.values_batch_get(
+            [f"{quote_sheet(LOG_SHEET)}!A:B"], params={"valueRenderOption": "FORMULA"},
+        )["valueRanges"][0].get("values", [])
+        if any(row and row[0] == message_key for row in log_rows[1:]):
+            return False
+
+        metadata = self.book.fetch_sheet_metadata(params={"fields": "sheets.properties"})
+        row_counts = {
+            item["properties"]["sheetId"]: item["properties"]["gridProperties"]["rowCount"]
+            for item in metadata["sheets"]
+        }
+        requests = []
+        for edit in edits:
+            sheet = self.sheets[edit.sheet]
+            if edit.row > row_counts[sheet.id]:
+                raise InputError(f"La fila {edit.row} no existe en {edit.sheet}.")
+            for col_index, value in sorted(edit.updates.items()):
+                if value is None:
+                    requests.append({"updateCells": {
+                        "start": {"sheetId": sheet.id, "rowIndex": edit.row - 1, "columnIndex": col_index},
+                        "rows": [{"values": [{}]}],
+                        "fields": "userEnteredValue",
+                    }})
+                else:
+                    requests.append({"updateCells": {
+                        "start": {"sheetId": sheet.id, "rowIndex": edit.row - 1, "columnIndex": col_index},
+                        "rows": [{"values": [cell_data(value)]}],
+                        "fields": "userEnteredValue,userEnteredFormat.numberFormat",
+                    }})
+
+        log_sheet = self.sheets[LOG_SHEET]
+        log_row = next_data_row(log_rows)
+        if log_row > row_counts[log_sheet.id]:
+            requests.append({"updateSheetProperties": {
+                "properties": {"sheetId": log_sheet.id, "gridProperties": {"rowCount": log_row + 100}},
+                "fields": "gridProperties.rowCount",
+            }})
+        requests.append({"updateCells": {
+            "start": {"sheetId": log_sheet.id, "rowIndex": log_row - 1, "columnIndex": 0},
+            "rows": [{"values": [cell_data(message_key), cell_data(len(edits))]}],
+            "fields": "userEnteredValue,userEnteredFormat.numberFormat",
+        }})
+        self.book.batch_update({"requests": requests})
+        return True
 
     def _read_calendar_rows(self) -> list[list]:
         calendar_result = self.book.values_batch_get(

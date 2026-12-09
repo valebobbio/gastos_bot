@@ -5,10 +5,15 @@ from decimal import Decimal
 from messages import (
     AdjustmentQuery,
     InputError,
+    ShowQuery,
     SummaryQuery,
+    extract_show_sheet,
+    format_show_header,
     number,
     parse_adjustment_query,
     parse_message,
+    parse_row_edits,
+    parse_show_query,
     parse_summary_query,
 )
 
@@ -173,6 +178,43 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(items[5].values[1:4], ("Banco", "Notebook", Decimal("600000")))
         self.assertEqual(items[6].values[1:3], ("Juan Pérez", "Préstamo personal"))
         self.assertEqual(items[6].values[0], date(2026, 10, 1))
+
+    def test_parse_show_query_and_header_detection(self):
+        self.assertEqual(parse_show_query("mostrar - 5"), ShowQuery("Egresos", 5))
+        self.assertEqual(parse_show_query("/mostrar@MiBot 3"), ShowQuery("Egresos", 3))
+        self.assertEqual(parse_show_query("mostrar ingresos 10"), ShowQuery("Ingresos", 10))
+        self.assertEqual(parse_show_query("/mostrar Deudas 2"), ShowQuery("Deudas", 2))
+        self.assertIsNone(parse_show_query("gasto | Pan | Comida | 1 | 100 | Itaú"))
+        for bad in ("mostrar", "mostrar - 0", "mostrar - 51", "mostrar - abc", "mostrar otra 5"):
+            with self.subTest(bad=bad), self.assertRaises(InputError):
+                parse_show_query(bad)
+        for sheet in ("Egresos", "Ingresos", "Deudas"):
+            self.assertEqual(extract_show_sheet(format_show_header(sheet) + "\n2- algo"), sheet)
+        self.assertIsNone(extract_show_sheet("Guardados 1 movimientos"))
+
+    def test_parse_row_edits_partial_fields(self):
+        edits = parse_row_edits(
+            "12- | | 3 | 1500 | |\n"
+            "13- Pan integral; ali; -; ; mp; 01/10/2026",
+            "Egresos",
+            TODAY,
+        )
+        self.assertEqual(edits[0].row, 12)
+        self.assertEqual(edits[0].updates, {3: Decimal("3"), 4: Decimal("1500")})
+        self.assertEqual(edits[1].row, 13)
+        self.assertEqual(edits[1].updates, {
+            0: "Pan integral", 1: "ali", 3: None, 6: "mp", 2: date(2026, 10, 1),
+        })
+
+        inc = parse_row_edits("5- | mp | 900000 | -", "Ingresos", TODAY)[0]
+        self.assertEqual(inc.updates, {1: "mp", 4: Decimal("900000"), 3: ""})
+
+        debt = parse_row_edits("4- | | | | 2", "Deudas", TODAY)[0]
+        self.assertEqual(debt.updates, {5: 2})
+
+        for bad in ("1- Pan", "12- | | | | |", "Pan | Comida"):
+            with self.subTest(bad=bad), self.assertRaises(InputError):
+                parse_row_edits(bad, "Egresos", TODAY)
 
 
 if __name__ == "__main__":

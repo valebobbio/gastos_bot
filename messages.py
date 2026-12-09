@@ -43,6 +43,7 @@ También podés usar /gasto, /ingreso o /deuda al inicio de una línea.
 /tipos: tipos disponibles para gastos y sus abreviaciones
 /resumen: balance del mes actual (también: resumen mes:dic, resumen ita, resumen ita dic; agregá -c para ver todas las columnas)
 /ajuste: registra un gasto de ajuste según el saldo real (ejemplo: ajuste ita 15000)
+/mostrar: últimas N filas de una hoja (ej: mostrar - 5, mostrar ingresos 5); respondé ese mensaje con "<fila>- ..." para editar
 /id: tu ID para autorizarlo en .env
 
 Si una línea tiene errores, no se guarda ninguna.
@@ -53,6 +54,11 @@ HEADERS = {
     "Egresos": ["Producto", "Tipo", "Fecha", "Cantidad", "Precio unitario", "Precio total", "Origen"],
     "Ingresos": ["Origen", "Destino", "Fecha", "Comentario", "Total"],
     "Deudas": ["Fecha", "Acreedor", "Descripción", "Total", "Cuotas", "Cuotas pagadas", "Monto cuota", "Pagado", "FechaLim", "Estado"],
+}
+SHOW_FORMATS = {
+    "Egresos": ("Producto | Tipo | Cantidad | Precio unitario | Origen | Fecha", (0, 1, 3, 4, 6, 2)),
+    "Ingresos": ("Origen | Destino | Total | Comentario | Fecha", (0, 1, 4, 3, 2)),
+    "Deudas": ("Acreedor | Descripción | Total | Cuotas | Cuotas pagadas | Vencimiento | Fecha", (1, 2, 3, 4, 5, 8, 0)),
 }
 DEFAULT_ACCOUNT = "Itaú"
 DEFAULT_EXPENSE_ORIGIN = DEFAULT_ACCOUNT
@@ -125,6 +131,152 @@ def parse_adjustment_query(text: str) -> AdjustmentQuery | None:
     if not account:
         raise InputError("Cuenta: no puede estar vacía.")
     return AdjustmentQuery(account=account, amount=signed_number(raw_tokens[-1], "Monto"))
+
+
+@dataclass(frozen=True)
+class ShowQuery:
+    sheet: str
+    count: int
+
+
+@dataclass(frozen=True)
+class RowEdit:
+    sheet: str
+    row: int
+    # Mapeo col_index (0-based en la hoja) -> nuevo valor (None significa vaciar celda).
+    updates: dict[int, object]
+
+
+def _resolve_sheet_name(raw: str) -> str:
+    token = raw.strip().lower()
+    if token in ("-", "egresos", "egreso", "gastos", "gasto") or "egresos".startswith(token):
+        return "Egresos"
+    if token in ("ingresos", "ingreso") or "ingresos".startswith(token):
+        return "Ingresos"
+    if token in ("deudas", "deuda") or "deudas".startswith(token):
+        return "Deudas"
+    raise InputError(f"Hoja inválida: {raw!r}. Usá Egresos, Ingresos, Deudas o -.")
+
+
+def parse_show_query(text: str) -> ShowQuery | None:
+    """Parsea 'mostrar <hoja> <número>' o '/mostrar <hoja> <número>'."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != 1 or "|" in lines[0] or ";" in lines[0]:
+        return None
+    raw_tokens = lines[0].split()
+    command = raw_tokens[0].lower().lstrip("/").split("@", 1)[0]
+    if command != "mostrar":
+        return None
+    if len(raw_tokens) == 2:
+        sheet_raw, count_raw = "-", raw_tokens[1]
+    elif len(raw_tokens) == 3:
+        sheet_raw, count_raw = raw_tokens[1], raw_tokens[2]
+    else:
+        raise InputError("Uso: mostrar <hoja|-> <cantidad> (ejemplo: mostrar - 5 o mostrar ingresos 5).")
+    sheet = _resolve_sheet_name(sheet_raw)
+    if not re.fullmatch(r"\d{1,3}", count_raw) or not (1 <= int(count_raw) <= 50):
+        raise InputError("La cantidad de filas a mostrar debe ser un entero entre 1 y 50.")
+    return ShowQuery(sheet=sheet, count=int(count_raw))
+
+
+def format_show_header(sheet: str) -> str:
+    return f"{sheet} (fila- {SHOW_FORMATS[sheet][0]}):"
+
+
+def extract_show_sheet(reply_text: str) -> str | None:
+    """Detecta la hoja a partir de la primera línea de una respuesta de /mostrar."""
+    first_line = next((line.strip() for line in reply_text.splitlines() if line.strip()), "")
+    for sheet in SHOW_FORMATS:
+        if first_line.startswith(f"{sheet} (fila- "):
+            return sheet
+    return None
+
+
+def parse_row_edit_line(line: str, sheet: str, today: date) -> RowEdit:
+    match = re.fullmatch(r"(\d+)\s*-\s*(.*)", line.strip())
+    if not match:
+        raise InputError(f"Usá el formato: <fila>- {SHOW_FORMATS[sheet][0]}")
+    row_number = int(match.group(1))
+    if row_number < 2:
+        raise InputError("El número de fila debe ser mayor o igual a 2 (la fila 1 son los encabezados).")
+    rest = match.group(2)
+    parts = split_fields(rest) if rest.strip() else []
+    max_fields = len(SHOW_FORMATS[sheet][1])
+    if len(parts) > max_fields:
+        raise InputError(f"{sheet}: se esperan como máximo {max_fields} campos después de '<fila>-'.")
+    padded = parts + [""] * (max_fields - len(parts))
+    updates: dict[int, object] = {}
+
+    if sheet == "Egresos":
+        product, category, quantity, price, origin, when_raw = padded
+        if product:
+            updates[0] = required(product, "Producto")
+        if category:
+            updates[1] = required(category, "Tipo")
+        if quantity:
+            updates[3] = None if quantity == "-" else number(quantity, "Cantidad", allow_zero=True)
+        if price:
+            updates[4] = number(price, "Precio unitario")
+        if origin:
+            updates[6] = DEFAULT_ACCOUNT if origin == "-" else origin
+        if when_raw:
+            updates[2] = parse_date(when_raw, today)
+    elif sheet == "Ingresos":
+        origin, destination, total, comment, when_raw = padded
+        if origin:
+            updates[0] = required(origin, "Origen")
+        if destination:
+            updates[1] = DEFAULT_ACCOUNT if destination == "-" else destination
+        if total:
+            updates[4] = number(total, "Total")
+        if comment:
+            updates[3] = "" if comment == "-" else comment
+        if when_raw:
+            updates[2] = parse_date(when_raw, today)
+    elif sheet == "Deudas":
+        creditor, description, total, installments, paid, due, when_raw = padded
+        if creditor:
+            updates[1] = required(creditor, "Acreedor")
+        if description:
+            updates[2] = required(description, "Descripción")
+        if total:
+            updates[3] = number(total, "Total")
+        if installments:
+            updates[4] = integer(installments, "Cuotas")
+        if paid:
+            updates[5] = integer(paid, "Cuotas pagadas")
+        if 4 in updates and 5 in updates and updates[5] > updates[4]:
+            raise InputError("Cuotas pagadas no puede superar Cuotas.")
+        if due:
+            updates[8] = "" if due == "-" else parse_date(due, today)
+        if when_raw:
+            updates[0] = parse_date(when_raw, today)
+        if 0 in updates and 8 in updates and updates[8] and updates[8] < updates[0]:
+            raise InputError("El vencimiento no puede ser anterior a la fecha de la deuda.")
+    else:
+        raise InputError(f"Hoja no soportada: {sheet}.")
+
+    if not updates:
+        raise InputError("Indicá al menos un campo para modificar.")
+    return RowEdit(sheet=sheet, row=row_number, updates=updates)
+
+
+def parse_row_edits(text: str, sheet: str, today: date) -> list[RowEdit]:
+    lines = [(i, line.strip()) for i, line in enumerate(text.splitlines(), 1) if line.strip()]
+    if not lines:
+        raise InputError(f"Indicá al menos una fila a editar: <fila>- {SHOW_FORMATS[sheet][0]}")
+    if len(lines) > 50:
+        raise InputError("El máximo es 50 ediciones por mensaje.")
+    edits = []
+    errors = []
+    for index, line in lines:
+        try:
+            edits.append(parse_row_edit_line(line, sheet, today))
+        except InputError as exc:
+            errors.append(f"Línea {index}: {exc}")
+    if errors:
+        raise InputError("No se modificó ninguna fila.\n" + "\n".join(errors))
+    return edits
 
 
 @dataclass(frozen=True)

@@ -6,14 +6,23 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
-from bot import accounts_command, adjustment_command, identity, register, summary_command, types_command
-from messages import InputError, Movement
+from bot import (
+    accounts_command,
+    adjustment_command,
+    identity,
+    register,
+    show_command,
+    summary_command,
+    types_command,
+)
+from messages import InputError, Movement, format_show_header
 from sheets import SummaryRow
 
 
 class BotTests(unittest.IsolatedAsyncioTestCase):
-    def setup_context(self, text, *, user_id=123, chat_type="private"):
-        message = SimpleNamespace(text=text, message_id=45, reply_text=AsyncMock())
+    def setup_context(self, text, *, user_id=123, chat_type="private", reply_text=None):
+        reply_to = SimpleNamespace(text=reply_text) if reply_text is not None else None
+        message = SimpleNamespace(text=text, message_id=45, reply_text=AsyncMock(), reply_to_message=reply_to)
         update = SimpleNamespace(
             effective_message=message,
             effective_chat=SimpleNamespace(id=123, type=chat_type),
@@ -211,6 +220,35 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         reply = update.effective_message.reply_text.call_args.args[0]
         self.assertIn("Tipos resueltos: ali → Alimentos", reply)
         self.assertIn("Cuentas resueltas: ita → Itaú", reply)
+
+    async def test_show_command_and_reply_edit(self):
+        update, context, store = self.setup_context("/mostrar - 2")
+        store.last_rows.return_value = [
+            (4, ["Café", "Alimentos", "", "200", "MercadoPago", "02/10/2026"]),
+            (5, ["Bondi", "Transporte", "2", "50", "Efectivo", "03/10/2026"]),
+        ]
+        await show_command(update, context)
+        shown_text = update.effective_message.reply_text.call_args.args[0]
+        self.assertTrue(shown_text.startswith(format_show_header("Egresos")))
+        self.assertIn("4- Café | Alimentos |  | 200 | MercadoPago | 02/10/2026", shown_text)
+        self.assertIn("5- Bondi | Transporte | 2 | 50 | Efectivo | 03/10/2026", shown_text)
+
+        # Responder al mensaje mostrado edita las filas correspondientes.
+        update2, context2, store2 = self.setup_context("4- | tra | 1 | | ita", reply_text=shown_text)
+
+        def fake_apply(edits, key):
+            edits[0].updates[1] = "Transporte"
+            edits[0].updates[6] = "Itaú"
+            return True
+
+        store2.apply_edits.side_effect = fake_apply
+        await register(update2, context2)
+        store2.save.assert_not_called()
+        store2.apply_edits.assert_called_once()
+        reply2 = update2.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Actualizadas 1 fila(s) en Egresos (4).", reply2)
+        self.assertIn("Tipos resueltos: tra → Transporte", reply2)
+        self.assertIn("Cuentas resueltas: ita → Itaú", reply2)
 
 
 if __name__ == "__main__":
