@@ -250,6 +250,16 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Tipos resueltos: tra → Transporte", reply2)
         self.assertIn("Cuentas resueltas: ita → Itaú", reply2)
 
+        # También funciona enviando '<fila>- ...' directo sin usar el botón Responder de Telegram.
+        update3, context3, store3 = self.setup_context("5- prueba3  trans  3  2")
+        store3.apply_edits.return_value = True
+        await register(update3, context3)
+        store3.save.assert_not_called()
+        store3.apply_edits.assert_called_once()
+        edits_arg = store3.apply_edits.call_args.args[0]
+        self.assertEqual(edits_arg[0].sheet, "Egresos")
+        self.assertEqual(edits_arg[0].row, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

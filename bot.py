@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from collections import Counter
 from datetime import datetime
 
@@ -28,6 +29,8 @@ from messages import (
 from sheets import ACCOUNT_COLUMNS, SheetLayoutError, SheetsStore, SummaryRow, suggest_shortcuts
 
 logger = logging.getLogger(__name__)
+ROW_EDIT_PREFIX = re.compile(r"^\d+\s*-")
+_last_shown_sheet: dict[int, str] = {}
 
 
 async def send_text(update: Update, text: str) -> None:
@@ -244,6 +247,8 @@ async def _handle_show(update: Update, context: ContextTypes.DEFAULT_TYPE, query
     if not rows:
         await send_text(update, f"No hay filas con datos en {query.sheet}.")
         return
+    if update.effective_chat is not None:
+        _last_shown_sheet[update.effective_chat.id] = query.sheet
     lines = [format_show_header(query.sheet)]
     for row_number, fields in rows:
         lines.append(f"{row_number}- " + " | ".join(fields))
@@ -335,6 +340,11 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     reply_to = getattr(message, "reply_to_message", None)
     reply_sheet = extract_show_sheet(reply_to.text) if reply_to and getattr(reply_to, "text", None) else None
+    if reply_sheet is None:
+        non_empty_lines = [line.strip() for line in message.text.splitlines() if line.strip()]
+        if non_empty_lines and all(ROW_EDIT_PREFIX.match(line) for line in non_empty_lines):
+            chat_id = update.effective_chat.id if update.effective_chat else 0
+            reply_sheet = _last_shown_sheet.get(chat_id, "Egresos")
     if reply_sheet is not None:
         await _handle_row_edits(update, context, reply_sheet)
         return
