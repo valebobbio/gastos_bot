@@ -33,11 +33,34 @@ ROW_EDIT_PREFIX = re.compile(r"^\d+\s*-")
 _last_shown_sheet: dict[int, str] = {}
 
 
-async def send_text(update: Update, text: str) -> None:
+def _split_chunks(text: str, *, limit: int = 3500, header: str = "") -> list[str]:
+    """Divide texto por saltos de línea sin exceder `limit` caracteres por mensaje."""
+    if len(text) <= limit:
+        return [text]
+    prefix = f"{header}\n" if header else ""
+    max_body = limit - len(prefix)
+    chunks: list[str] = []
+    current = ""
+    for line in text.splitlines():
+        segments = [line[i:i + max_body] for i in range(0, len(line), max_body)] if len(line) > max_body else [line]
+        for segment in segments:
+            candidate = f"{current}\n{segment}" if current else segment
+            if len(candidate) <= max_body:
+                current = candidate
+            else:
+                if current:
+                    chunks.append(prefix + current)
+                current = segment
+    if current:
+        chunks.append(prefix + current)
+    return chunks or [text]
+
+
+async def send_text(update: Update, text: str, *, repeat_header: str = "") -> None:
     """Telegram admite como máximo 4096 caracteres por mensaje."""
     if update.effective_message:
-        for start in range(0, len(text), 3500):
-            await update.effective_message.reply_text(text[start:start + 3500])
+        for chunk in _split_chunks(text, header=repeat_header):
+            await update.effective_message.reply_text(chunk)
 
 
 def is_private(update: Update) -> bool:
@@ -249,10 +272,13 @@ async def _handle_show(update: Update, context: ContextTypes.DEFAULT_TYPE, query
         return
     if update.effective_chat is not None:
         _last_shown_sheet[update.effective_chat.id] = query.sheet
-    lines = [format_show_header(query.sheet)]
-    for row_number, fields in rows:
-        lines.append(f"{row_number}- " + " | ".join(fields))
-    await send_text(update, "\n".join(lines))
+    header = format_show_header(query.sheet)
+    body_lines = [f"{row_number}- " + " | ".join(fields) for row_number, fields in rows]
+    full_text = header + "\n" + "\n".join(body_lines)
+    if len(full_text) <= 3500:
+        await send_text(update, full_text)
+    else:
+        await send_text(update, "\n".join(body_lines), repeat_header=header)
 
 
 async def show_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -342,14 +368,20 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if not message or not message.text:
         return
-    reply_to = getattr(message, "reply_to_message", None)
-    reply_sheet = extract_show_sheet(reply_to.text) if reply_to and getattr(reply_to, "text", None) else None
-    if reply_sheet is None:
-        non_empty_lines = [line.strip() for line in message.text.splitlines() if line.strip()]
-        if non_empty_lines and all(ROW_EDIT_PREFIX.match(line) for line in non_empty_lines):
-            chat_id = update.effective_chat.id if update.effective_chat else 0
-            reply_sheet = _last_shown_sheet.get(chat_id, "Egresos")
-    if reply_sheet is not None:
+    non_empty_lines = [line.strip() for line in message.text.splitlines() if line.strip()]
+    is_row_edit = bool(non_empty_lines) and all(ROW_EDIT_PREFIX.match(line) for line in non_empty_lines)
+    if is_row_edit:
+        reply_to = getattr(message, "reply_to_message", None)
+        reply_sheet = extract_show_sheet(reply_to.text) if reply_to and getattr(reply_to, "text", None) else None
+        if reply_sheet is None and update.effective_chat is not None:
+            reply_sheet = _last_shown_sheet.get(update.effective_chat.id)
+        if reply_sheet is None:
+            await send_text(
+                update,
+                "No puedo saber qué hoja querés editar (el servidor se reinició o no ejecutaste /mostrar). "
+                "Respondé directamente al mensaje de /mostrar o volvé a ejecutar /mostrar.",
+            )
+            return
         await _handle_row_edits(update, context, reply_sheet)
         return
     try:

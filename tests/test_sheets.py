@@ -452,6 +452,22 @@ class SheetTests(unittest.TestCase):
             store.save_adjustment(parse_adjustment_query("ajuste ita 15000"), today, "123:72")
         store.book.batch_update.assert_not_called()
 
+        # Si el mensaje ya estaba registrado en _BotRegistro, devuelve (False, None) antes de comparar saldo.
+        store_dup = self.make_store({
+            LOG_SHEET: [LOG_HEADERS, ["123:70", 1]],
+            CALENDAR_SHEET: [["Mes", "Inicio", "Fin"], ["Diciembre", "3/12", "31/12"]],
+            SUMMARY_SHEET: [
+                ["Mes", "Cuenta", "Total anterior", "Total ingresos", "Total egresos", "Balance mensual", "Balance total"],
+                ["Diciembre", "Itaú", 0, 12000, 0, 12000, 12000],
+            ],
+        })
+        store_dup.sheets[CALENDAR_SHEET] = SimpleNamespace(id=5, row_count=100)
+        store_dup.sheets[SUMMARY_SHEET] = SimpleNamespace(id=6, row_count=100)
+        saved_dup, mov_dup = store_dup.save_adjustment(parse_adjustment_query("ajuste ita 12000"), today, "123:70")
+        self.assertFalse(saved_dup)
+        self.assertIsNone(mov_dup)
+        store_dup.book.batch_update.assert_not_called()
+
     def test_expense_type_smart_resolution_and_validation(self):
         store = self.make_store()
         properties_metadata = store.book.fetch_sheet_metadata.return_value

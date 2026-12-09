@@ -13,6 +13,7 @@ Desde la consola Bash de PythonAnywhere:
 """
 
 import asyncio
+import atexit
 import hmac
 import json
 import logging
@@ -36,6 +37,8 @@ SECRET_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 _init_lock = threading.Lock()
 _request_lock = threading.Lock()
 _runtime: tuple[Config, SheetsStore] | None = None
+_ptb_loop: asyncio.AbstractEventLoop | None = None
+_ptb_app = None
 
 
 def _configure_logging() -> None:
@@ -57,16 +60,42 @@ def get_runtime() -> tuple[Config, SheetsStore]:
     return _runtime
 
 
-async def _process_update_async(config: Config, store: SheetsStore, payload: dict) -> None:
-    async with build_application(config, store, use_updater=False) as ptb_app:
-        update = Update.de_json(payload, ptb_app.bot)
-        if update is not None:
-            await ptb_app.process_update(update)
+def _shutdown_app() -> None:
+    global _ptb_loop, _ptb_app
+    if _ptb_app is not None and _ptb_loop is not None and not _ptb_loop.is_closed():
+        try:
+            _ptb_loop.run_until_complete(_ptb_app.shutdown())
+        except Exception:
+            pass
+    if _ptb_loop is not None and not _ptb_loop.is_closed():
+        _ptb_loop.close()
+    _ptb_app = None
+    _ptb_loop = None
+
+
+atexit.register(_shutdown_app)
 
 
 def process_payload(config: Config, store: SheetsStore, payload: dict) -> None:
+    global _ptb_loop, _ptb_app
     with _request_lock:
-        asyncio.run(_process_update_async(config, store, payload))
+        if _ptb_app is None or _ptb_loop is None or _ptb_loop.is_closed():
+            loop = asyncio.new_event_loop()
+            ptb_app = build_application(config, store, use_updater=False)
+            try:
+                loop.run_until_complete(ptb_app.initialize())
+            except Exception:
+                try:
+                    loop.run_until_complete(ptb_app.shutdown())
+                except Exception:
+                    pass
+                loop.close()
+                raise
+            _ptb_loop = loop
+            _ptb_app = ptb_app
+        update = Update.de_json(payload, _ptb_app.bot)
+        if update is not None:
+            _ptb_loop.run_until_complete(_ptb_app.process_update(update))
 
 
 def _respond(start_response, status: str, body: str) -> list[bytes]:
@@ -105,7 +134,7 @@ def application(environ: dict, start_response) -> list[bytes]:
         return _respond(start_response, "503 Service Unavailable", "webhook secret not configured")
 
     provided_secret = environ.get("HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN", "")
-    if not hmac.compare_digest(provided_secret, config.webhook_secret):
+    if not hmac.compare_digest(provided_secret.encode("utf-8"), config.webhook_secret.encode("utf-8")):
         return _respond(start_response, "403 Forbidden", "forbidden")
 
     try:
@@ -148,6 +177,7 @@ async def _manage_webhook(action: str) -> None:
                 url=config.webhook_url,
                 secret_token=config.webhook_secret,
                 allowed_updates=["message"],
+                max_connections=1,
             )
             print(f"Webhook registrado en: {config.webhook_url}")
         elif action == "delete":

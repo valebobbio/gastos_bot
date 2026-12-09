@@ -2,7 +2,7 @@ import io
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import webhook
 
@@ -54,6 +54,11 @@ class WebhookTests(unittest.TestCase):
                 headers={"HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN": "incorrecto"},
             )
             self.assertEqual(status, "403 Forbidden")
+            status, _ = call_wsgi(
+                "POST", "/webhook", body=b"{}",
+                headers={"HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN": "ñandú"},
+            )
+            self.assertEqual(status, "403 Forbidden")
             processor.assert_not_called()
 
     def test_webhook_requires_configured_secret(self):
@@ -89,6 +94,27 @@ class WebhookTests(unittest.TestCase):
             self.assertEqual(status, "200 OK")
             self.assertEqual(body, "ok")
             processor.assert_called_once_with(config, store, payload)
+
+    def test_process_payload_reuses_initialized_application(self):
+        webhook._shutdown_app()
+        fake_app = Mock()
+        fake_app.bot = Mock()
+        fake_app.initialize = AsyncMock()
+        fake_app.process_update = AsyncMock()
+        fake_app.shutdown = AsyncMock()
+        config, store = self.make_runtime(secret="ok_secret")
+        payload = {"update_id": 1}
+        try:
+            with patch.object(webhook, "build_application", return_value=fake_app) as builder, \
+                 patch.object(webhook.Update, "de_json", return_value="fake_update"):
+                webhook.process_payload(config, store, payload)
+                webhook.process_payload(config, store, {"update_id": 2})
+                builder.assert_called_once_with(config, store, use_updater=False)
+                fake_app.initialize.assert_awaited_once()
+                self.assertEqual(fake_app.process_update.await_count, 2)
+        finally:
+            webhook._shutdown_app()
+            fake_app.shutdown.assert_awaited_once()
 
 
 if __name__ == "__main__":

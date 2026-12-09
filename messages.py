@@ -311,7 +311,7 @@ class Movement:
             values[6] = f"=IF(E{row}=0;D{row};D{row}/E{row})"
             values[7] = f"=IF(E{row}=0;0;MIN(D{row};F{row}*G{row}))"
             values[9] = (
-                f'=IF(H{row}>=D{row};"Pagada",'
+                f'=IF(H{row}>=D{row};"Pagada";'
                 f'IF(AND(ISNUMBER(I{row});I{row}<TODAY());"Vencida";"Pendiente"))'
             )
         return values

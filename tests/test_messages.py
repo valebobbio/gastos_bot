@@ -30,7 +30,7 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(items[0].values[2], TODAY)
         self.assertEqual(items[1].values[4], Decimal("2500.50"))
         self.assertEqual(items[1].values[2], date(2026, 10, 1))
-        self.assertEqual(items[0].cells(2)[5], "=IF(D2=0,E2,D2*E2)")
+        self.assertEqual(items[0].cells(2)[5], "=IF(D2=0;E2;D2*E2)")
 
     def test_mixed_message(self):
         items = parse_message(
@@ -42,7 +42,10 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(items[1].values[3], "")
         self.assertEqual(items[2].values[8], date(2026, 11, 15))
         self.assertIn("F8*G8", items[2].cells(8)[7])
-        self.assertIn("TODAY()", items[2].cells(8)[9])
+        estado_formula = items[2].cells(8)[9]
+        self.assertIn("TODAY()", estado_formula)
+        self.assertNotIn(",", estado_formula)
+        self.assertIn('"Pagada";IF(', estado_formula)
 
     def test_amount_formats(self):
         for text, expected in [("1500", "1500"), ("1500,50", "1500.50"), ("1.500,50", "1500.50"), ("1500.50", "1500.50"), ("1.234.567,89", "1234567.89")]:

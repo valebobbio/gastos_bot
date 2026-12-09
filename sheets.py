@@ -642,8 +642,13 @@ class SheetsStore:
 
     def save_adjustment(
         self, query: AdjustmentQuery, today: date, message_key: str,
-    ) -> tuple[bool, Movement]:
+    ) -> tuple[bool, Movement | None]:
         """Registra un egreso de ajuste para que Balance total coincida con query.amount."""
+        log_rows = self.book.values_batch_get(
+            [f"{quote_sheet(LOG_SHEET)}!A:B"], params={"valueRenderOption": "FORMULA"},
+        )["valueRanges"][0].get("values", [])
+        if any(row and row[0] == message_key for row in log_rows[1:]):
+            return False, None
         if SUMMARY_SHEET not in self.sheets:
             raise InputError(f"No encontré la hoja {SUMMARY_SHEET}.")
         if CALENDAR_SHEET not in self.sheets:

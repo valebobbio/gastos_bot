@@ -6,7 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
+import bot
 from bot import (
+    _split_chunks,
     accounts_command,
     adjustment_command,
     identity,
@@ -250,7 +252,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Tipos resueltos: tra → Transporte", reply2)
         self.assertIn("Cuentas resueltas: ita → Itaú", reply2)
 
-        # También funciona enviando '<fila>- ...' directo sin usar el botón Responder de Telegram.
+        # También funciona enviando '<fila>- ...' directo si hay una hoja recordada en el chat.
         update3, context3, store3 = self.setup_context("5- prueba3  trans  3  2")
         store3.apply_edits.return_value = True
         await register(update3, context3)
@@ -259,6 +261,31 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         edits_arg = store3.apply_edits.call_args.args[0]
         self.assertEqual(edits_arg[0].sheet, "Egresos")
         self.assertEqual(edits_arg[0].row, 5)
+
+        # Responder a un mensaje de mostrar con otro comando (ej. resumen) NO lo secuestra como edición.
+        update4, context4, store4 = self.setup_context("resumen", reply_text=shown_text)
+        store4.query_summary.return_value = [
+            SummaryRow("Diciembre", "Itaú", "$ 400", "$ 1.000", "$ 200", "$ 800", "$ 1.200"),
+        ]
+        await register(update4, context4)
+        store4.apply_edits.assert_not_called()
+        store4.query_summary.assert_called_once()
+
+        # Sin Responder y sin hoja recordada (ej. tras reinicio), NO asume Egresos.
+        bot._last_shown_sheet.clear()
+        update5, context5, store5 = self.setup_context("5- -q")
+        await register(update5, context5)
+        store5.apply_edits.assert_not_called()
+        self.assertIn("No puedo saber qué hoja", update5.effective_message.reply_text.call_args.args[0])
+
+    def test_split_chunks_preserves_lines_and_repeats_header(self):
+        header = format_show_header("Egresos")
+        lines = [f"{i}- Producto {i} | Otros | 1 | 100 | Itaú | 01/12/2026" for i in range(2, 12)]
+        chunks = _split_chunks("\n".join(lines), limit=220, header=header)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 220)
+            self.assertTrue(chunk.startswith(header + "\n"))
 
 
 if __name__ == "__main__":
