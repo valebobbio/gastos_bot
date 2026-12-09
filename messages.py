@@ -62,6 +62,7 @@ SHOW_FORMATS = {
 }
 DEFAULT_ACCOUNT = "Itaú"
 DEFAULT_EXPENSE_ORIGIN = DEFAULT_ACCOUNT
+DEFAULT_SHOW_COUNT = 5
 
 
 class InputError(ValueError):
@@ -159,7 +160,7 @@ def _resolve_sheet_name(raw: str) -> str:
 
 
 def parse_show_query(text: str) -> ShowQuery | None:
-    """Parsea 'mostrar <hoja> <número>' o '/mostrar <hoja> <número>'."""
+    """Parsea 'mostrar [hoja|-] [número|-]' o '/mostrar ...'."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if len(lines) != 1 or "|" in lines[0] or ";" in lines[0]:
         return None
@@ -167,13 +168,22 @@ def parse_show_query(text: str) -> ShowQuery | None:
     command = raw_tokens[0].lower().lstrip("/").split("@", 1)[0]
     if command != "mostrar":
         return None
-    if len(raw_tokens) == 2:
-        sheet_raw, count_raw = "-", raw_tokens[1]
+    if len(raw_tokens) == 1:
+        sheet_raw, count_raw = "-", "-"
+    elif len(raw_tokens) == 2:
+        if raw_tokens[1] == "-":
+            sheet_raw, count_raw = "-", "-"
+        elif re.fullmatch(r"\d+", raw_tokens[1]):
+            sheet_raw, count_raw = "-", raw_tokens[1]
+        else:
+            sheet_raw, count_raw = raw_tokens[1], "-"
     elif len(raw_tokens) == 3:
         sheet_raw, count_raw = raw_tokens[1], raw_tokens[2]
     else:
-        raise InputError("Uso: mostrar <hoja|-> <cantidad> (ejemplo: mostrar - 5 o mostrar ingresos 5).")
+        raise InputError("Uso: mostrar [hoja|-] [cantidad|-] (ejemplo: mostrar, mostrar - 5, mostrar ingresos).")
     sheet = _resolve_sheet_name(sheet_raw)
+    if count_raw == "-":
+        return ShowQuery(sheet=sheet, count=DEFAULT_SHOW_COUNT)
     if not re.fullmatch(r"\d{1,3}", count_raw) or not (1 <= int(count_raw) <= 50):
         raise InputError("La cantidad de filas a mostrar debe ser un entero entre 1 y 50.")
     return ShowQuery(sheet=sheet, count=int(count_raw))

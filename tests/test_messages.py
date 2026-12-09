@@ -180,12 +180,17 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(items[6].values[0], date(2026, 10, 1))
 
     def test_parse_show_query_and_header_detection(self):
+        self.assertEqual(parse_show_query("mostrar"), ShowQuery("Egresos", 5))
+        self.assertEqual(parse_show_query("mostrar -"), ShowQuery("Egresos", 5))
+        self.assertEqual(parse_show_query("mostrar - -"), ShowQuery("Egresos", 5))
+        self.assertEqual(parse_show_query("mostrar ingresos"), ShowQuery("Ingresos", 5))
+        self.assertEqual(parse_show_query("mostrar ingresos -"), ShowQuery("Ingresos", 5))
         self.assertEqual(parse_show_query("mostrar - 5"), ShowQuery("Egresos", 5))
         self.assertEqual(parse_show_query("/mostrar@MiBot 3"), ShowQuery("Egresos", 3))
         self.assertEqual(parse_show_query("mostrar ingresos 10"), ShowQuery("Ingresos", 10))
         self.assertEqual(parse_show_query("/mostrar Deudas 2"), ShowQuery("Deudas", 2))
         self.assertIsNone(parse_show_query("gasto | Pan | Comida | 1 | 100 | Itaú"))
-        for bad in ("mostrar", "mostrar - 0", "mostrar - 51", "mostrar - abc", "mostrar otra 5"):
+        for bad in ("mostrar - 0", "mostrar 0", "mostrar - 51", "mostrar - abc", "mostrar otra 5", "mostrar otra"):
             with self.subTest(bad=bad), self.assertRaises(InputError):
                 parse_show_query(bad)
         for sheet in ("Egresos", "Ingresos", "Deudas"):
