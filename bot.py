@@ -82,6 +82,29 @@ async def accounts_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await send_text(update, "\n".join(lines))
 
 
+async def types_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await authorized(update, context):
+        return
+    store = context.application.bot_data["store"]
+    try:
+        types = await asyncio.to_thread(store.expense_types)
+    except Exception as exc:
+        logger.error("Error al leer tipos en Sheets (%s)", type(exc).__name__)
+        await send_text(update, "No pude leer los tipos desde Google Sheets.")
+        return
+    if not types:
+        await send_text(update, "No encontré una lista desplegable de tipos en Egresos!B2.")
+        return
+    lines = ["Tipos disponibles para Egresos:"]
+    for item in types:
+        shortcuts = suggest_shortcuts(item, types)
+        if shortcuts:
+            lines.append(f"- {item} → {', '.join(shortcuts)}")
+        else:
+            lines.append(f"- {item}")
+    await send_text(update, "\n".join(lines))
+
+
 def format_summary_rows(rows: list[SummaryRow], *, detailed: bool = False) -> str:
     grouped: dict[str, list[SummaryRow]] = {}
     for row in rows:
@@ -228,6 +251,7 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     store = context.application.bot_data["store"]
     key = f"{update.effective_chat.id}:{message.message_id}"
+    original_types = [movement.values[1] for movement in movements if movement.sheet == "Egresos"]
     original_accounts = [
         movement.values[ACCOUNT_COLUMNS[movement.sheet][0]]
         for movement in movements
@@ -252,6 +276,12 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     counts = Counter(movement.sheet for movement in movements)
     details = ", ".join(f"{sheet}: {count}" for sheet, count in counts.items())
+    resolved_types = [movement.values[1] for movement in movements if movement.sheet == "Egresos"]
+    type_changes = list(dict.fromkeys(
+        f"{before} → {after}"
+        for before, after in zip(original_types, resolved_types)
+        if before != after
+    ))
     resolved_accounts = [
         movement.values[ACCOUNT_COLUMNS[movement.sheet][0]]
         for movement in movements
@@ -263,6 +293,8 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if before != after
     ))
     reply = f"Guardados {len(movements)} movimientos en {config.spreadsheet_name}.\n{details}"
+    if type_changes:
+        reply += "\nTipos resueltos: " + ", ".join(type_changes)
     if changes:
         reply += "\nCuentas resueltas: " + ", ".join(changes)
     reply = await _append_expense_balances(reply, store, movements)
@@ -289,6 +321,7 @@ def build_application(config: Config, store: SheetsStore, *, use_updater: bool =
     app.add_handler(CommandHandler("id", identity))
     app.add_handler(CommandHandler(["start", "help", "ayuda"], help_command))
     app.add_handler(CommandHandler("cuentas", accounts_command))
+    app.add_handler(CommandHandler("tipos", types_command))
     app.add_handler(CommandHandler("resumen", summary_command))
     app.add_handler(CommandHandler("ajuste", adjustment_command))
     # Los comandos de registro pasan por el mismo parser que el texto normal.

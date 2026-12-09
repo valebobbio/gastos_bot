@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
-from bot import accounts_command, adjustment_command, identity, register, summary_command
+from bot import accounts_command, adjustment_command, identity, register, summary_command, types_command
 from messages import InputError, Movement
 from sheets import SummaryRow
 
@@ -179,6 +179,38 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await adjustment_command(update2, context2)
         reply2 = update2.effective_message.reply_text.call_args.args[0]
         self.assertIn("Cuenta: MercadoPago | Ajuste: -500.00", reply2)
+
+    async def test_types_command_lists_types_and_shortcuts(self):
+        update, context, store = self.setup_context("/tipos")
+        store.expense_types.return_value = ["Alimentos", "Transporte", "Salud Pública", "Otros"]
+        await types_command(update, context)
+        reply = update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Tipos disponibles para Egresos:", reply)
+        self.assertIn("Alimentos → ali", reply)
+        self.assertIn("Transporte → tra", reply)
+        self.assertIn("Salud Pública → sp", reply)
+
+    async def test_types_command_when_no_validation_list(self):
+        update, context, store = self.setup_context("/tipos")
+        store.expense_types.return_value = None
+        await types_command(update, context)
+        reply = update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("No encontré una lista desplegable de tipos", reply)
+
+    async def test_resolved_types_reported_in_confirmation(self):
+        update, context, store = self.setup_context("gasto | Pan | ali | 1 | 100 | ita")
+
+        def fake_save(movements, key):
+            movements[0] = Movement(movements[0].sheet, (
+                movements[0].values[0], "Alimentos", *movements[0].values[2:6], "Itaú",
+            ))
+            return True
+
+        store.save.side_effect = fake_save
+        await register(update, context)
+        reply = update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Tipos resueltos: ali → Alimentos", reply)
+        self.assertIn("Cuentas resueltas: ita → Itaú", reply)
 
 
 if __name__ == "__main__":

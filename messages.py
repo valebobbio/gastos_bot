@@ -40,6 +40,7 @@ También podés usar /gasto, /ingreso o /deuda al inicio de una línea.
 
 /ayuda: este mensaje
 /cuentas: cuentas disponibles (Origen en gastos y Destino en ingresos) y sus abreviaciones
+/tipos: tipos disponibles para gastos y sus abreviaciones
 /resumen: balance del mes actual (también: resumen mes:dic, resumen ita, resumen ita dic; agregá -c para ver todas las columnas)
 /ajuste: registra un gasto de ajuste según el saldo real (ejemplo: ajuste ita 15000)
 /id: tu ID para autorizarlo en .env

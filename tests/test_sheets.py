@@ -126,7 +126,7 @@ class SheetTests(unittest.TestCase):
         }]}]}]}]}
 
         def metadata_side_effect(params):
-            if "ranges" in params:
+            if params.get("ranges") == ["'Egresos'!G2"]:
                 return validation_metadata
             return properties_metadata
 
@@ -443,6 +443,51 @@ class SheetTests(unittest.TestCase):
         store.book.batch_update.reset_mock()
         with self.assertRaisesRegex(InputError, "ya es 15000"):
             store.save_adjustment(parse_adjustment_query("ajuste ita 15000"), today, "123:72")
+        store.book.batch_update.assert_not_called()
+
+    def test_expense_type_smart_resolution_and_validation(self):
+        store = self.make_store()
+        properties_metadata = store.book.fetch_sheet_metadata.return_value
+        type_validation = {"sheets": [{"data": [{"rowData": [{"values": [{
+            "dataValidation": {
+                "condition": {
+                    "type": "ONE_OF_LIST",
+                    "values": [
+                        {"userEnteredValue": "Alimentos"},
+                        {"userEnteredValue": "Transporte"},
+                        {"userEnteredValue": "Salud Pública"},
+                        {"userEnteredValue": "Otros"},
+                    ],
+                }
+            }
+        }]}]}]}]}
+
+        def metadata_side_effect(params):
+            if params.get("ranges") == ["'Egresos'!B2"]:
+                return type_validation
+            return properties_metadata
+
+        store.book.fetch_sheet_metadata.side_effect = metadata_side_effect
+
+        ok_movements = parse_message(
+            "gasto | Pan | ali | 1 | 100 | Itaú\n"
+            "gasto | Bondi | tra | 1 | 50 | Itaú\n"
+            "gasto | Consulta | sp | 1 | 200 | Itaú",
+            date(2026, 10, 2),
+        )
+        self.assertTrue(store.save(ok_movements, "123:80"))
+        requests = store.book.batch_update.call_args.args[0]["requests"]
+        rows = requests[1]["updateCells"]["rows"]
+        self.assertEqual(rows[0]["values"][1]["userEnteredValue"], {"stringValue": "Alimentos"})
+        self.assertEqual(rows[1]["values"][1]["userEnteredValue"], {"stringValue": "Transporte"})
+        self.assertEqual(rows[2]["values"][1]["userEnteredValue"], {"stringValue": "Salud Pública"})
+
+        store.book.batch_update.reset_mock()
+        bad = parse_message("gasto | Pan | xyz | 1 | 100 | Itaú", date(2026, 10, 2))
+        with self.assertRaises(InputError) as ctx:
+            store.save(bad, "123:81")
+        self.assertIn("Tipo inválido: 'xyz'", str(ctx.exception))
+        self.assertNotIn("Itaú", str(ctx.exception))
         store.book.batch_update.assert_not_called()
 
     def test_empty_expense_quantity_does_not_write_column_d(self):

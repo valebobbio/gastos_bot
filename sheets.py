@@ -25,6 +25,15 @@ ACCOUNT_COLUMNS = {
     "Egresos": (6, "G2", "Origen"),
     "Ingresos": (1, "B2", "Destino"),
 }
+DROPDOWN_COLUMNS = {
+    "Egresos": (
+        (1, "B2", "Tipo", False),
+        (6, "G2", "Origen", True),
+    ),
+    "Ingresos": (
+        (1, "B2", "Destino", True),
+    ),
+}
 
 
 class SheetLayoutError(ValueError):
@@ -46,8 +55,10 @@ def _tokenize(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", _normalize_text(split_camel))
 
 
-def resolve_origin(raw: str, options: list[str], *, label: str = "Origen") -> str:
-    """Resuelve una cuenta al nombre exacto de la lista de validación."""
+def resolve_origin(
+    raw: str, options: list[str], *, label: str = "Origen", default_hint: str | None = DEFAULT_ACCOUNT,
+) -> str:
+    """Resuelve un valor al nombre exacto de la lista de validación."""
     if raw in options:
         return raw
     query = _normalize_text(raw)
@@ -120,10 +131,8 @@ def resolve_origin(raw: str, options: list[str], *, label: str = "Origen") -> st
         close = ", ".join(opt for score, opt in scored if best_score - score < 0.1)
         raise InputError(f"{label} ambiguo: {raw!r}. Coincide con: {close}.")
 
-    raise InputError(
-        f"{label} inválido: {raw!r}. Opciones: {', '.join(options)} "
-        f"(o dejalo vacío para usar {DEFAULT_ACCOUNT})."
-    )
+    hint = f" (o dejalo vacío para usar {default_hint})" if default_hint else ""
+    raise InputError(f"{label} inválido: {raw!r}. Opciones: {', '.join(options)}{hint}.")
 
 
 def _resolves_to(candidate: str, option: str, options: list[str]) -> bool:
@@ -354,6 +363,20 @@ def dropdown_options(metadata: dict) -> list[str] | None:
     return None
 
 
+def _dropdown_range(metadata: dict) -> str | None:
+    """Extrae el rango referenciado si la regla es ONE_OF_RANGE."""
+    for sheet in metadata.get("sheets", []):
+        for grid in sheet.get("data", []):
+            for row in grid.get("rowData", []):
+                for cell in row.get("values", []):
+                    condition = cell.get("dataValidation", {}).get("condition", {})
+                    if condition.get("type") == "ONE_OF_RANGE":
+                        values = condition.get("values", [])
+                        if values and "userEnteredValue" in values[0]:
+                            return str(values[0]["userEnteredValue"]).lstrip("=").strip() or None
+    return None
+
+
 def next_data_row(rows: list[list]) -> int:
     """Ignora las filas que únicamente contienen fórmulas precargadas."""
     last = 1
@@ -469,10 +492,26 @@ class SheetsStore:
             "ranges": [f"{quote_sheet(sheet_name)}!{cell_ref}"],
             "fields": "sheets.data.rowData.values.dataValidation",
         })
-        return dropdown_options(metadata)
+        options = dropdown_options(metadata)
+        if options is not None:
+            return options
+        ref_range = _dropdown_range(metadata)
+        if not ref_range:
+            return None
+        result = self.book.values_batch_get([ref_range], params={"valueRenderOption": "FORMATTED_VALUE"})
+        values = [
+            str(cell).strip()
+            for row in result["valueRanges"][0].get("values", [])
+            for cell in row
+            if cell is not None and str(cell).strip()
+        ]
+        return list(dict.fromkeys(values)) or None
 
     def expense_origins(self) -> list[str] | None:
         return self._dropdown_for("Egresos", "G2")
+
+    def expense_types(self) -> list[str] | None:
+        return self._dropdown_for("Egresos", "B2")
 
     def _read_calendar_rows(self) -> list[list]:
         calendar_result = self.book.values_batch_get(
@@ -626,25 +665,29 @@ class SheetsStore:
         Ejecutar secuencialmente: un único proceso del bot por documento.
         """
         names = list(dict.fromkeys(movement.sheet for movement in movements)) + [LOG_SHEET]
-        cached_dropdowns: dict[str, list[str] | None] = {}
-        for sheet_name, (col_index, cell_ref, label) in ACCOUNT_COLUMNS.items():
+        cached_dropdowns: dict[tuple[str, str], list[str] | None] = {}
+        for sheet_name, columns in DROPDOWN_COLUMNS.items():
             if sheet_name not in names:
                 continue
-            allowed = self._dropdown_for(sheet_name, cell_ref)
-            if not allowed and sheet_name != "Egresos":
-                if "Egresos" not in cached_dropdowns:
-                    cached_dropdowns["Egresos"] = self.expense_origins()
-                allowed = cached_dropdowns["Egresos"]
-            cached_dropdowns[sheet_name] = allowed
-            if not allowed:
-                continue
-            for index, movement in enumerate(movements):
-                if movement.sheet == sheet_name:
-                    resolved = resolve_origin(movement.values[col_index], allowed, label=label)
-                    if resolved != movement.values[col_index]:
-                        values = list(movement.values)
-                        values[col_index] = resolved
-                        movements[index] = Movement(movement.sheet, tuple(values))
+            for col_index, cell_ref, label, has_default in columns:
+                allowed = self._dropdown_for(sheet_name, cell_ref)
+                if not allowed and sheet_name == "Ingresos" and cell_ref == "B2":
+                    if ("Egresos", "G2") not in cached_dropdowns:
+                        cached_dropdowns[("Egresos", "G2")] = self.expense_origins()
+                    allowed = cached_dropdowns[("Egresos", "G2")]
+                cached_dropdowns[(sheet_name, cell_ref)] = allowed
+                if not allowed:
+                    continue
+                default_hint = DEFAULT_ACCOUNT if has_default else None
+                for index, movement in enumerate(movements):
+                    if movement.sheet == sheet_name:
+                        resolved = resolve_origin(
+                            movement.values[col_index], allowed, label=label, default_hint=default_hint,
+                        )
+                        if resolved != movement.values[col_index]:
+                            values = list(movement.values)
+                            values[col_index] = resolved
+                            movements[index] = Movement(movement.sheet, tuple(values))
         ranges = [
             f"{quote_sheet(name)}!A:{chr(64 + (len(HEADERS[name]) if name in HEADERS else 2))}"
             for name in names
