@@ -559,7 +559,10 @@ class SheetsStore:
         cached_dropdowns: dict[tuple[str, str], list[str] | None] = {}
         for sheet_name in sheet_names:
             for col_index, cell_ref, label, has_default in DROPDOWN_COLUMNS.get(sheet_name, ()):
-                if not any(edit.sheet == sheet_name and col_index in edit.updates for edit in edits):
+                if not any(
+                    edit.sheet == sheet_name and edit.updates.get(col_index) is not None
+                    for edit in edits
+                ):
                     continue
                 allowed = self._dropdown_for(sheet_name, cell_ref)
                 if not allowed and sheet_name == "Ingresos" and cell_ref == "B2":
@@ -571,7 +574,7 @@ class SheetsStore:
                     continue
                 default_hint = DEFAULT_ACCOUNT if has_default else None
                 for edit in edits:
-                    if edit.sheet == sheet_name and col_index in edit.updates:
+                    if edit.sheet == sheet_name and edit.updates.get(col_index) is not None:
                         raw_val = str(edit.updates[col_index])
                         edit.updates[col_index] = resolve_origin(
                             raw_val, allowed, label=label, default_hint=default_hint,

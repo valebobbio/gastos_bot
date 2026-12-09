@@ -551,6 +551,19 @@ class SheetTests(unittest.TestCase):
         self.assertEqual(expense_updates[1]["fields"], "userEnteredValue")
         self.assertEqual(expense_updates[2]["rows"][0]["values"][0]["userEnteredValue"], {"numberValue": 250.0})
 
+    def test_apply_edits_clear_row_with_dash_q(self):
+        store = self.make_store()
+        edits = parse_row_edits("10- -q", "Egresos", date(2026, 10, 2))
+        self.assertTrue(store.apply_edits(edits, "123:91"))
+        requests = store.book.batch_update.call_args.args[0]["requests"]
+        expense_updates = [
+            req["updateCells"]
+            for req in requests
+            if "updateCells" in req and req["updateCells"]["start"]["sheetId"] == store.sheets["Egresos"].id
+        ]
+        self.assertEqual([u["start"]["columnIndex"] for u in expense_updates], list(range(7)))
+        self.assertTrue(all(u["rows"] == [{"values": [{}]}] and u["fields"] == "userEnteredValue" for u in expense_updates))
+
     def test_empty_expense_quantity_does_not_write_column_d(self):
         store = self.make_store()
         movements = parse_message("gasto | Pan | Comida |  | 100 | Itaú", date(2026, 10, 2))

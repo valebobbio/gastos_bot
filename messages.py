@@ -43,7 +43,7 @@ También podés usar /gasto, /ingreso o /deuda al inicio de una línea.
 /tipos: tipos disponibles para gastos y sus abreviaciones
 /resumen: balance del mes actual (también: resumen mes:dic, resumen ita, resumen ita dic; agregá -c para ver todas las columnas)
 /ajuste: registra un gasto de ajuste según el saldo real (ejemplo: ajuste ita 15000)
-/mostrar: últimas N filas de una hoja (ej: mostrar - 5, mostrar ingresos 5); respondé ese mensaje con "<fila>- ..." para editar
+/mostrar: últimas N filas de una hoja (ej: mostrar - 5, mostrar ingresos 5); respondé ese mensaje con "<fila>- ..." para editar o "<fila>- -q" para vaciar la fila
 /id: tu ID para autorizarlo en .env
 
 Si una línea tiene errores, no se guarda ninguna.
@@ -210,6 +210,14 @@ def parse_row_edit_line(line: str, sheet: str, today: date) -> RowEdit:
     if row_number < 2:
         raise InputError("El número de fila debe ser mayor o igual a 2 (la fila 1 son los encabezados).")
     rest = match.group(2)
+    if rest.strip().lower() == "-q":
+        if sheet not in HEADERS:
+            raise InputError(f"Hoja no soportada: {sheet}.")
+        return RowEdit(
+            sheet=sheet,
+            row=row_number,
+            updates={col: None for col in range(len(HEADERS[sheet]))},
+        )
     parts = split_fields(rest) if rest.strip() else []
     max_fields = len(SHOW_FORMATS[sheet][1])
     if len(parts) > max_fields:

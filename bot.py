@@ -281,13 +281,15 @@ async def _handle_row_edits(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         await send_text(update, str(exc))
         return
     original_types = [
-        str(edit.updates[1]) for edit in edits if edit.sheet == "Egresos" and 1 in edit.updates
+        str(edit.updates[1])
+        for edit in edits
+        if edit.sheet == "Egresos" and edit.updates.get(1) is not None
     ]
     account_col = ACCOUNT_COLUMNS[sheet][0] if sheet in ACCOUNT_COLUMNS else None
     original_accounts = [
         str(edit.updates[account_col])
         for edit in edits
-        if account_col is not None and account_col in edit.updates
+        if account_col is not None and edit.updates.get(account_col) is not None
     ]
     key = f"{update.effective_chat.id}:{message.message_id}"
     try:
@@ -308,7 +310,9 @@ async def _handle_row_edits(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     row_list = ", ".join(str(edit.row) for edit in edits)
     reply = f"Actualizadas {len(edits)} fila(s) en {sheet} ({row_list})."
     resolved_types = [
-        str(edit.updates[1]) for edit in edits if edit.sheet == "Egresos" and 1 in edit.updates
+        str(edit.updates[1])
+        for edit in edits
+        if edit.sheet == "Egresos" and edit.updates.get(1) is not None
     ]
     type_changes = list(dict.fromkeys(
         f"{before} → {after}"
@@ -318,7 +322,7 @@ async def _handle_row_edits(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     resolved_accounts = [
         str(edit.updates[account_col])
         for edit in edits
-        if account_col is not None and account_col in edit.updates
+        if account_col is not None and edit.updates.get(account_col) is not None
     ]
     account_changes = list(dict.fromkeys(
         f"{before} → {after}"

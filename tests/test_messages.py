@@ -221,6 +221,16 @@ class MessageTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(InputError):
                 parse_row_edits(bad, "Egresos", TODAY)
 
+        cleared_exp = parse_row_edits("261- -q", "Egresos", TODAY)[0]
+        self.assertEqual(cleared_exp.row, 261)
+        self.assertEqual(cleared_exp.updates, {col: None for col in range(7)})
+
+        cleared_inc = parse_row_edits("5- -Q", "Ingresos", TODAY)[0]
+        self.assertEqual(cleared_inc.updates, {col: None for col in range(5)})
+
+        with self.assertRaises(InputError):
+            parse_row_edits("1- -q", "Egresos", TODAY)
+
 
 if __name__ == "__main__":
     unittest.main()
