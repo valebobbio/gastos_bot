@@ -5,6 +5,7 @@ from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 import re
+import time
 import unicodedata
 
 import gspread
@@ -28,6 +29,10 @@ SCOPES = [
 ]
 LOG_SHEET = "_BotRegistro"
 LOG_HEADERS = ["Mensaje Telegram", "Movimientos"]
+LOG_MAX_ROWS = 200
+LOG_TRIM_KEEP = 100
+DROPDOWN_CACHE_TTL = 300.0
+CALENDAR_CACHE_TTL = 1800.0
 SUMMARY_SHEET = "Resumen"
 CALENDAR_SHEET = "Calendario_pagos"
 ACCOUNT_COLUMNS = {
@@ -516,11 +521,108 @@ class SheetsStore:
         ]
         return list(dict.fromkeys(values)) or None
 
+    def _dropdown_cache_dict(self) -> dict[tuple[str, str], tuple[list[str] | None, float]]:
+        cache = getattr(self, "_dropdown_cache", None)
+        if cache is None:
+            cache = {}
+            self._dropdown_cache = cache
+        return cache
+
+    def _get_dropdown(
+        self, sheet_name: str, cell_ref: str, *, force_refresh: bool = False,
+    ) -> tuple[list[str] | None, bool]:
+        cache = self._dropdown_cache_dict()
+        key = (sheet_name, cell_ref)
+        now = time.monotonic()
+        if not force_refresh and key in cache:
+            options, expires_at = cache[key]
+            if now < expires_at:
+                return options, True
+        options = self._dropdown_for(sheet_name, cell_ref)
+        cache[key] = (options, now + DROPDOWN_CACHE_TTL)
+        return options, False
+
+    def _get_dropdown_with_fallback(
+        self, sheet_name: str, cell_ref: str, *, force_refresh: bool = False,
+    ) -> tuple[list[str] | None, bool]:
+        options, from_cache = self._get_dropdown(sheet_name, cell_ref, force_refresh=force_refresh)
+        if not options and sheet_name == "Ingresos" and cell_ref == "B2":
+            return self._get_dropdown("Egresos", "G2", force_refresh=force_refresh)
+        return options, from_cache
+
+    def _resolve_field(
+        self, raw: str, sheet_name: str, cell_ref: str, label: str, has_default: bool,
+    ) -> str:
+        default_hint = DEFAULT_ACCOUNT if has_default else None
+        allowed, from_cache = self._get_dropdown_with_fallback(sheet_name, cell_ref)
+        if not allowed:
+            return raw
+        try:
+            return resolve_origin(raw, allowed, label=label, default_hint=default_hint)
+        except InputError:
+            if not from_cache:
+                raise
+            # Refresca una vez por si se agregó una cuenta/tipo nuevo en Google Sheets.
+            allowed, _ = self._get_dropdown_with_fallback(sheet_name, cell_ref, force_refresh=True)
+            if not allowed:
+                return raw
+            return resolve_origin(raw, allowed, label=label, default_hint=default_hint)
+
+    def _row_counts_dict(self) -> dict[int, int]:
+        counts = getattr(self, "_row_counts", None)
+        if counts is None:
+            counts = {sheet.id: sheet.row_count for sheet in self.sheets.values()}
+            self._row_counts = counts
+        return counts
+
+    def _ensure_row_counts(self, required_last_rows: dict[int, int]) -> dict[int, int]:
+        """Refresca rowCount desde Google Sheets únicamente cuando alguna hoja necesita crecer."""
+        counts = self._row_counts_dict()
+        if any(last_row > counts.get(sheet_id, 0) for sheet_id, last_row in required_last_rows.items()):
+            metadata = self.book.fetch_sheet_metadata(params={"fields": "sheets.properties"})
+            for item in metadata["sheets"]:
+                props = item["properties"]
+                counts[props["sheetId"]] = props["gridProperties"]["rowCount"]
+        return counts
+
+    def _log_write_requests(
+        self, log_rows: list[list], message_key: str, count: int, row_counts: dict[int, int],
+    ) -> tuple[list[dict], int | None]:
+        """Genera las operaciones sobre _BotRegistro, recortando entradas viejas si supera LOG_MAX_ROWS."""
+        log_sheet = self.sheets[LOG_SHEET]
+        log_row = next_data_row(log_rows)
+        requests: list[dict] = []
+        new_row_count: int | None = None
+        current_count = row_counts[log_sheet.id]
+        if log_row > LOG_MAX_ROWS + 1:
+            trim_count = (log_row - 2) - LOG_TRIM_KEEP
+            requests.append({"deleteDimension": {"range": {
+                "sheetId": log_sheet.id,
+                "dimension": "ROWS",
+                "startIndex": 1,
+                "endIndex": 1 + trim_count,
+            }}})
+            log_row -= trim_count
+            current_count -= trim_count
+            new_row_count = current_count
+        if log_row > current_count:
+            new_row_count = log_row + 100
+            requests.append({"updateSheetProperties": {
+                "properties": {"sheetId": log_sheet.id, "gridProperties": {"rowCount": new_row_count}},
+                "fields": "gridProperties.rowCount",
+            }})
+        requests.append({"updateCells": {
+            "start": {"sheetId": log_sheet.id, "rowIndex": log_row - 1, "columnIndex": 0},
+            "rows": [{"values": [cell_data(message_key), cell_data(count)]}],
+            "fields": "userEnteredValue,userEnteredFormat.numberFormat",
+        }})
+        return requests, new_row_count
+
     def expense_origins(self) -> list[str] | None:
-        return self._dropdown_for("Egresos", "G2")
+        return self._get_dropdown("Egresos", "G2", force_refresh=True)[0]
 
     def expense_types(self) -> list[str] | None:
-        return self._dropdown_for("Egresos", "B2")
+        return self._get_dropdown("Egresos", "B2", force_refresh=True)[0]
 
     def last_rows(self, sheet_name: str, count: int) -> list[tuple[int, list[str]]]:
         """Devuelve las últimas `count` filas con valor de `sheet_name` en formato de edición."""
@@ -556,28 +658,12 @@ class SheetsStore:
         if not edits:
             return False
         sheet_names = list(dict.fromkeys(edit.sheet for edit in edits))
-        cached_dropdowns: dict[tuple[str, str], list[str] | None] = {}
         for sheet_name in sheet_names:
             for col_index, cell_ref, label, has_default in DROPDOWN_COLUMNS.get(sheet_name, ()):
-                if not any(
-                    edit.sheet == sheet_name and edit.updates.get(col_index) is not None
-                    for edit in edits
-                ):
-                    continue
-                allowed = self._dropdown_for(sheet_name, cell_ref)
-                if not allowed and sheet_name == "Ingresos" and cell_ref == "B2":
-                    if ("Egresos", "G2") not in cached_dropdowns:
-                        cached_dropdowns[("Egresos", "G2")] = self.expense_origins()
-                    allowed = cached_dropdowns[("Egresos", "G2")]
-                cached_dropdowns[(sheet_name, cell_ref)] = allowed
-                if not allowed:
-                    continue
-                default_hint = DEFAULT_ACCOUNT if has_default else None
                 for edit in edits:
                     if edit.sheet == sheet_name and edit.updates.get(col_index) is not None:
-                        raw_val = str(edit.updates[col_index])
-                        edit.updates[col_index] = resolve_origin(
-                            raw_val, allowed, label=label, default_hint=default_hint,
+                        edit.updates[col_index] = self._resolve_field(
+                            str(edit.updates[col_index]), sheet_name, cell_ref, label, has_default,
                         )
 
         log_rows = self.book.values_batch_get(
@@ -586,11 +672,12 @@ class SheetsStore:
         if any(row and row[0] == message_key for row in log_rows[1:]):
             return False
 
-        metadata = self.book.fetch_sheet_metadata(params={"fields": "sheets.properties"})
-        row_counts = {
-            item["properties"]["sheetId"]: item["properties"]["gridProperties"]["rowCount"]
-            for item in metadata["sheets"]
-        }
+        log_sheet = self.sheets[LOG_SHEET]
+        required_rows: dict[int, int] = {log_sheet.id: next_data_row(log_rows)}
+        for edit in edits:
+            sheet_id = self.sheets[edit.sheet].id
+            required_rows[sheet_id] = max(required_rows.get(sheet_id, 0), edit.row)
+        row_counts = self._ensure_row_counts(required_rows)
         requests = []
         for edit in edits:
             sheet = self.sheets[edit.sheet]
@@ -610,27 +697,35 @@ class SheetsStore:
                         "fields": "userEnteredValue,userEnteredFormat.numberFormat",
                     }})
 
-        log_sheet = self.sheets[LOG_SHEET]
-        log_row = next_data_row(log_rows)
-        if log_row > row_counts[log_sheet.id]:
-            requests.append({"updateSheetProperties": {
-                "properties": {"sheetId": log_sheet.id, "gridProperties": {"rowCount": log_row + 100}},
-                "fields": "gridProperties.rowCount",
-            }})
-        requests.append({"updateCells": {
-            "start": {"sheetId": log_sheet.id, "rowIndex": log_row - 1, "columnIndex": 0},
-            "rows": [{"values": [cell_data(message_key), cell_data(len(edits))]}],
-            "fields": "userEnteredValue,userEnteredFormat.numberFormat",
-        }})
+        log_reqs, new_log_row_count = self._log_write_requests(log_rows, message_key, len(edits), row_counts)
+        requests.extend(log_reqs)
         self.book.batch_update({"requests": requests})
+        if new_log_row_count is not None:
+            row_counts[log_sheet.id] = new_log_row_count
         return True
 
-    def _read_calendar_rows(self) -> list[list]:
+    def _read_calendar_rows(self, *, force_refresh: bool = False) -> list[list]:
+        cached = getattr(self, "_calendar_cache", None)
+        now = time.monotonic()
+        if not force_refresh and cached is not None and now < cached[1]:
+            return cached[0]
         calendar_result = self.book.values_batch_get(
             [f"{quote_sheet(CALENDAR_SHEET)}!A:C"],
             params={"valueRenderOption": "UNFORMATTED_VALUE", "dateTimeRenderOption": "SERIAL_NUMBER"},
         )
-        return calendar_result["valueRanges"][0].get("values", [])
+        rows = calendar_result["valueRanges"][0].get("values", [])
+        self._calendar_cache = (rows, now + CALENDAR_CACHE_TTL)
+        return rows
+
+    def _resolve_month_cached(self, target: date) -> str | None:
+        cached = getattr(self, "_calendar_cache", None)
+        from_cache = cached is not None and time.monotonic() < cached[1]
+        rows = self._read_calendar_rows()
+        month = resolve_billing_month(target, rows)
+        if month is None and from_cache:
+            rows = self._read_calendar_rows(force_refresh=True)
+            month = resolve_billing_month(target, rows)
+        return month
 
     def _read_summary_rows(self, *, unformatted: bool = False) -> list[list]:
         option = "UNFORMATTED_VALUE" if unformatted else "FORMATTED_VALUE"
@@ -653,7 +748,7 @@ class SheetsStore:
             raise InputError(f"No encontré la hoja {SUMMARY_SHEET}.")
         if CALENDAR_SHEET not in self.sheets:
             raise InputError(f"No encontré la hoja {CALENDAR_SHEET}.")
-        current_month = resolve_billing_month(today, self._read_calendar_rows())
+        current_month = self._resolve_month_cached(today)
         if not current_month:
             raise InputError(
                 f"La fecha actual no corresponde a ningún mes en {CALENDAR_SHEET}."
@@ -695,7 +790,7 @@ class SheetsStore:
         def current_billing_month() -> str:
             if CALENDAR_SHEET not in self.sheets:
                 raise InputError(f"No encontré la hoja {CALENDAR_SHEET}. Usá resumen mes:<mes>.")
-            current = resolve_billing_month(today, self._read_calendar_rows())
+            current = self._resolve_month_cached(today)
             if not current:
                 raise InputError(
                     f"La fecha actual no corresponde a ningún mes en {CALENDAR_SHEET}. "
@@ -754,11 +849,10 @@ class SheetsStore:
         expenses = [movement for movement in movements if movement.sheet == "Egresos"]
         if not expenses or SUMMARY_SHEET not in self.sheets or CALENDAR_SHEET not in self.sheets:
             return []
-        calendar_rows = self._read_calendar_rows()
         pairs: list[tuple[str, str]] = []
         seen: set[tuple[str, str]] = set()
         for movement in expenses:
-            month_name = resolve_billing_month(movement.values[2], calendar_rows)
+            month_name = self._resolve_month_cached(movement.values[2])
             if not month_name:
                 continue
             account = str(movement.values[6])
@@ -782,24 +876,14 @@ class SheetsStore:
         Ejecutar secuencialmente: un único proceso del bot por documento.
         """
         names = list(dict.fromkeys(movement.sheet for movement in movements)) + [LOG_SHEET]
-        cached_dropdowns: dict[tuple[str, str], list[str] | None] = {}
         for sheet_name, columns in DROPDOWN_COLUMNS.items():
             if sheet_name not in names:
                 continue
             for col_index, cell_ref, label, has_default in columns:
-                allowed = self._dropdown_for(sheet_name, cell_ref)
-                if not allowed and sheet_name == "Ingresos" and cell_ref == "B2":
-                    if ("Egresos", "G2") not in cached_dropdowns:
-                        cached_dropdowns[("Egresos", "G2")] = self.expense_origins()
-                    allowed = cached_dropdowns[("Egresos", "G2")]
-                cached_dropdowns[(sheet_name, cell_ref)] = allowed
-                if not allowed:
-                    continue
-                default_hint = DEFAULT_ACCOUNT if has_default else None
                 for index, movement in enumerate(movements):
                     if movement.sheet == sheet_name:
-                        resolved = resolve_origin(
-                            movement.values[col_index], allowed, label=label, default_hint=default_hint,
+                        resolved = self._resolve_field(
+                            str(movement.values[col_index]), sheet_name, cell_ref, label, has_default,
                         )
                         if resolved != movement.values[col_index]:
                             values = list(movement.values)
@@ -816,14 +900,9 @@ class SheetsStore:
         }
         if any(row and row[0] == message_key for row in snapshots[LOG_SHEET][1:]):
             return False
-        # Refrescar el tamaño evita reducir una grilla ampliada desde Google Sheets.
-        metadata = self.book.fetch_sheet_metadata(params={"fields": "sheets.properties"})
-        row_counts = {
-            item["properties"]["sheetId"]: item["properties"]["gridProperties"]["rowCount"]
-            for item in metadata["sheets"]
-        }
-        starts = {name: next_data_row(rows) for name, rows in snapshots.items()}
-        grouped = {name: [] for name in names}
+        data_names = [name for name in names if name != LOG_SHEET]
+        starts = {name: next_data_row(snapshots[name]) for name in data_names}
+        grouped = {name: [] for name in data_names}
         for movement in movements:
             row_number = starts[movement.sheet] + len(grouped[movement.sheet])
             formulas = {5} if movement.sheet == "Egresos" else {6, 7, 9} if movement.sheet == "Deudas" else set()
@@ -832,14 +911,23 @@ class SheetsStore:
                 for i, value in enumerate(movement.cells(row_number))
             ]
             grouped[movement.sheet].append(cells)
-        grouped[LOG_SHEET].append([cell_data(message_key), cell_data(len(movements))])
+        log_sheet = self.sheets[LOG_SHEET]
+        required_rows = {
+            self.sheets[name].id: starts[name] + len(rows) - 1
+            for name, rows in grouped.items()
+        }
+        required_rows[log_sheet.id] = next_data_row(snapshots[LOG_SHEET])
+        row_counts = self._ensure_row_counts(required_rows)
+        pending_row_counts: dict[int, int] = {}
         requests = []
         for name, rows in grouped.items():
             sheet = self.sheets[name]
             last_row = starts[name] + len(rows) - 1
             if last_row > row_counts[sheet.id]:
+                new_count = last_row + 100
+                pending_row_counts[sheet.id] = new_count
                 requests.append({"updateSheetProperties": {
-                    "properties": {"sheetId": sheet.id, "gridProperties": {"rowCount": last_row + 100}},
+                    "properties": {"sheetId": sheet.id, "gridProperties": {"rowCount": new_count}},
                     "fields": "gridProperties.rowCount",
                 }})
             if name in HEADERS and last_row > 2:
@@ -857,7 +945,14 @@ class SheetsStore:
                     "pasteType": "PASTE_DATA_VALIDATION",
                 }})
             requests.extend(row_update_requests(sheet.id, starts[name], rows))
+        log_reqs, new_log_row_count = self._log_write_requests(
+            snapshots[LOG_SHEET], message_key, len(movements), row_counts,
+        )
+        if new_log_row_count is not None:
+            pending_row_counts[log_sheet.id] = new_log_row_count
+        requests.extend(log_reqs)
         # batchUpdate es atómico incluso si el mensaje mezcla hojas.
         # El registro de Telegram se guarda en la misma transacción.
         self.book.batch_update({"requests": requests})
+        row_counts.update(pending_row_counts)
         return True

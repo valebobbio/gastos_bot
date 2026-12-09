@@ -15,7 +15,9 @@ from messages import (
 from sheets import (
     CALENDAR_SHEET,
     LOG_HEADERS,
+    LOG_MAX_ROWS,
     LOG_SHEET,
+    LOG_TRIM_KEEP,
     SUMMARY_SHEET,
     SheetsStore,
     cell_data,
@@ -579,6 +581,76 @@ class SheetTests(unittest.TestCase):
         ]
         self.assertEqual([u["start"]["columnIndex"] for u in expense_updates], list(range(7)))
         self.assertTrue(all(u["rows"] == [{"values": [{}]}] and u["fields"] == "userEnteredValue" for u in expense_updates))
+
+    def test_dropdown_and_row_count_caching_and_auto_refresh(self):
+        store = self.make_store()
+        properties_metadata = store.book.fetch_sheet_metadata.return_value
+        origins = [{"userEnteredValue": "Itaú"}, {"userEnteredValue": "MercadoPago"}]
+
+        def make_val(values):
+            return {"sheets": [{"data": [{"rowData": [{"values": [{
+                "dataValidation": {"condition": {"type": "ONE_OF_LIST", "values": values}},
+            }]}]}]}]}
+
+        def metadata_side_effect(params):
+            if params.get("ranges") == ["'Egresos'!G2"]:
+                return make_val(origins)
+            if params.get("ranges") == ["'Egresos'!B2"]:
+                return make_val([{"userEnteredValue": "Otros"}])
+            return properties_metadata
+
+        store.book.fetch_sheet_metadata.side_effect = metadata_side_effect
+
+        # Primer gasto: carga desplegables (2 llamadas metadata) y NO pide rowCount (entra en 1000).
+        self.assertTrue(store.save(parse_message("gasto | Pan | Otros | 1 | 100 | ita", date(2026, 12, 8)), "1:1"))
+        self.assertEqual(store.book.fetch_sheet_metadata.call_count, 2)
+
+        # Segundo gasto: usa caché de desplegables y de rowCount -> 0 llamadas metadata.
+        store.book.fetch_sheet_metadata.reset_mock()
+        self.assertTrue(store.save(parse_message("gasto | Café | Otros | 1 | 200 | mp", date(2026, 12, 8)), "1:2"))
+        store.book.fetch_sheet_metadata.assert_not_called()
+
+        # Si se agrega una cuenta nueva en Sheets, un fallo invalida caché y reintenta automáticamente.
+        origins.append({"userEnteredValue": "Prex"})
+        self.assertTrue(store.save(parse_message("gasto | Agua | Otros | 1 | 50 | prex", date(2026, 12, 8)), "1:3"))
+        self.assertEqual(store.book.fetch_sheet_metadata.call_count, 1)
+
+    def test_calendar_cache_avoids_repeated_reads(self):
+        store = self.make_store({
+            CALENDAR_SHEET: [["Mes", "Inicio", "Fin"], ["Diciembre", "3/12", "31/12"]],
+            SUMMARY_SHEET: [
+                ["Mes", "Cuenta", "Total anterior", "Total ingresos", "Total egresos", "Balance mensual", "Balance total"],
+                ["Diciembre", "Itaú", "0", "0", "0", "0", "$ 1.000"],
+            ],
+        })
+        store.sheets[CALENDAR_SHEET] = SimpleNamespace(id=5, row_count=100)
+        store.sheets[SUMMARY_SHEET] = SimpleNamespace(id=6, row_count=100)
+        movs = parse_message("gasto | Pan | Otros | 1 | 100 | Itaú | 08/12/2026", date(2026, 12, 8))
+        self.assertEqual(store.expense_balances(movs), [("Diciembre", "Itaú", "$ 1.000")])
+        self.assertEqual(store.expense_balances(movs), [("Diciembre", "Itaú", "$ 1.000")])
+        calendar_calls = [
+            call for call in store.book.values_batch_get.call_args_list
+            if call.args[0] == [f"'{CALENDAR_SHEET}'!A:C"]
+        ]
+        self.assertEqual(len(calendar_calls), 1)
+
+    def test_log_sheet_trims_oldest_rows_when_exceeding_max(self):
+        log_rows = [LOG_HEADERS] + [[f"1:{i}", 1] for i in range(1, LOG_MAX_ROWS + 1)]
+        store = self.make_store({LOG_SHEET: log_rows})
+        movs = parse_message("ingreso | Trabajo | Itaú | 500 | -", date(2026, 12, 8))
+        self.assertTrue(store.save(movs, "1:999"))
+        requests = store.book.batch_update.call_args.args[0]["requests"]
+        deletes = [req["deleteDimension"] for req in requests if "deleteDimension" in req]
+        self.assertEqual(len(deletes), 1)
+        expected_trim = LOG_MAX_ROWS - LOG_TRIM_KEEP
+        self.assertEqual(deletes[0]["range"], {
+            "sheetId": store.sheets[LOG_SHEET].id,
+            "dimension": "ROWS",
+            "startIndex": 1,
+            "endIndex": 1 + expected_trim,
+        })
+        log_update = requests[-1]["updateCells"]
+        self.assertEqual(log_update["start"]["rowIndex"], LOG_TRIM_KEEP + 1)
 
     def test_empty_expense_quantity_does_not_write_column_d(self):
         store = self.make_store()
