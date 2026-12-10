@@ -5,6 +5,7 @@ Programa en Python 3.10+ que recibe mensajes de Telegram y guarda cada movimient
 - **Egresos:** Producto, Tipo, Fecha, Cantidad, Precio unitario, Precio total, Origen.
 - **Ingresos:** Origen, Destino, Fecha, Comentario, Total.
 - **Deudas:** Fecha, Acreedor, Descripción, Total, Cuotas, Cuotas pagadas, Monto cuota, Pagado, FechaLim, Estado.
+- **Resumen:** Mes, Cuenta, Total anterior, Total ingresos, Total egresos, Balance mensual, Balance total. _Acceso de solo lectura._
 
 El bot no modifica las hojas **Resumen** y **Calendario**. Las fechas se guardan como fechas reales y los importes como números, compatibles con las fórmulas de la plantilla. Revisá manualmente los períodos de Calendario: la plantilla adjunta contiene solamente agosto–diciembre y algunos límites no coinciden con el inicio/fin natural de cada mes.
 
