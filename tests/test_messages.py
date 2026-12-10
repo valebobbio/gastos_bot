@@ -234,6 +234,27 @@ class MessageTests(unittest.TestCase):
         with self.assertRaises(InputError):
             parse_row_edits("1- -q", "Egresos", TODAY)
 
+    def test_implicit_expense_default_and_mistyped_kinds_fail(self):
+        items = parse_message(
+            "Leche | Alimentos | 2 | 1500 | Efectivo\n"
+            "Pan francés  Alimentos  -  2500  -  01/10/2026\n"
+            "Café; Alimentos; ; 1200; ",
+            TODAY,
+        )
+        self.assertEqual([item.sheet for item in items], ["Egresos", "Egresos", "Egresos"])
+        self.assertEqual(items[0].values, ("Leche", "Alimentos", TODAY, Decimal(2), Decimal(1500), None, "Efectivo"))
+        self.assertEqual(items[1].values, ("Pan francés", "Alimentos", date(2026, 10, 1), None, Decimal(2500), None, "Itaú"))
+        self.assertEqual(items[2].values, ("Café", "Alimentos", TODAY, None, Decimal(1200), None, "Itaú"))
+
+        for mistyped in (
+            "gast | Leche | Alimentos | 2 | 1500 | Efectivo",
+            "/gast | Leche | Alimentos | 2 | 1500 | Efectivo",
+            "deud | Banco | Notebook | 600000 | 6 | 0 | 15/11/2026",
+            "ingres | Trabajo | Itaú | 850000 | Sueldo",
+        ):
+            with self.subTest(mistyped=mistyped), self.assertRaises(InputError):
+                parse_message(mistyped, TODAY)
+
 
 if __name__ == "__main__":
     unittest.main()
