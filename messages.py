@@ -10,8 +10,9 @@ HELP_TEXT = """Registro de gastos, ingresos y deudas
 Cada línea es un movimiento. Separá los campos con |, ; o doble espacio ("  ").
 Podés mezclar tipos en un mismo mensaje.
 
-Gasto:
+Gasto (podés omitir "gasto" al inicio):
 gasto | producto | tipo | cantidad | precio unitario | origen | fecha
+producto | tipo | cantidad | precio unitario | origen | fecha
 
 Ingreso:
 ingreso | origen | destino | total | comentario | fecha
@@ -389,10 +390,16 @@ def parse_line(line: str, today: date) -> Movement:
     kind = parts[0].lower().lstrip("/").split("@", 1)[0]
     sizes = {"gasto": 6, "egreso": 6, "ingreso": 5, "deuda": 7}
     if kind not in sizes:
-        raise InputError("El primer campo debe ser gasto, ingreso o deuda. Consultá /ayuda.")
+        if parts[0].startswith("/"):
+            raise InputError("El primer campo debe ser gasto, ingreso o deuda. Consultá /ayuda.")
+        parts = ["gasto", *parts]
+        kind = "gasto"
     expected = sizes[kind]
     if len(parts) not in (expected, expected + 1):
-        raise InputError(f"{kind}: se esperan {expected - 1} campos después del tipo y, opcionalmente, la fecha. Consultá /ayuda.")
+        raise InputError(
+            f"{kind}: se esperan {expected - 1} campos después del tipo "
+            "(o 5 campos directos para gasto) y, opcionalmente, la fecha. Consultá /ayuda."
+        )
     when = parse_date(parts[-1], today) if len(parts) == expected + 1 else today
     fields = parts[1:expected]
     if kind in ("gasto", "egreso"):
