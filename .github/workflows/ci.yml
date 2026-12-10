@@ -1,0 +1,76 @@
+name: CI y Seguridad
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: # Agrega un botón "Run workflow" en GitHub para correrlo a mano
+
+permissions:
+  contents: read # Principio de mínimo privilegio: este workflow solo lee el código
+
+jobs:
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false # Si falla en 3.10, igual termina de probar en 3.13
+      matrix:
+        python-version: ["3.10", "3.13"] # 3.10 (mínimo del README) y 3.13 (PythonAnywhere)
+
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Instalar dependencias y linter
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt ruff
+
+      - name: Analizar código con Ruff
+        run: ruff check .
+
+      - name: Verificar imports principales
+        run: python -c "import bot, webhook, sheets, messages, config"
+
+      - name: Correr tests unitarios
+        run: python -m unittest discover -s tests -v
+
+  security:
+    name: Seguridad y Secretos
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar historial completo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Descarga todos los commits para escanear también el historial
+
+      - name: Verificar que no haya credenciales rastreadas en Git
+        run: |
+          if git ls-files | grep -E '(^\.env$|^credentials.*\.json$)'; then
+            echo "ERROR: Se encontró un archivo de credenciales versionado en Git."
+            exit 1
+          fi
+
+      - name: Escanear secretos con Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configurar Python para auditoría
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Auditar vulnerabilidades en dependencias
+        run: |
+          pip install -r requirements.txt pip-audit
+          pip-audit
