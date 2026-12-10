@@ -141,13 +141,13 @@ class MessageTests(unittest.TestCase):
             parse_summary_query("resumen mes:oct mes:dic")
 
     def test_parse_adjustment_query(self):
-        self.assertEqual(parse_adjustment_query("ajuste ita 12000"), AdjustmentQuery("ita", Decimal("12000")))
+        self.assertEqual(parse_adjustment_query("ajuste ita 12000"), AdjustmentQuery("ita", Decimal(12000)))
         self.assertEqual(
             parse_adjustment_query("/ajuste@MiBot res beca 5.000,50"),
             AdjustmentQuery("res beca", Decimal("5000.50")),
         )
-        self.assertEqual(parse_adjustment_query("ajuste efe 0"), AdjustmentQuery("efe", Decimal("0")))
-        self.assertEqual(parse_adjustment_query("ajuste cred -2500"), AdjustmentQuery("cred", Decimal("-2500")))
+        self.assertEqual(parse_adjustment_query("ajuste efe 0"), AdjustmentQuery("efe", Decimal(0)))
+        self.assertEqual(parse_adjustment_query("ajuste cred -2500"), AdjustmentQuery("cred", Decimal(-2500)))
         self.assertIsNone(parse_adjustment_query("gasto | Pan | Comida | 1 | 100 | Itaú"))
         for bad in ("ajuste", "ajuste ita", "ajuste ita abc"):
             with self.subTest(bad=bad), self.assertRaises(InputError):
@@ -168,7 +168,7 @@ class MessageTests(unittest.TestCase):
             "Egresos", "Egresos", "Egresos", "Ingresos", "Ingresos", "Deudas", "Deudas",
         ])
         self.assertEqual(items[0].values[0], "Leche descremada")
-        self.assertEqual(items[0].values[3], Decimal("2"))
+        self.assertEqual(items[0].values[3], Decimal(2))
         self.assertEqual(items[1].values[0], "Pan francés")
         self.assertIsNone(items[1].values[3])
         self.assertEqual(items[1].values[6], "Itaú")
@@ -178,7 +178,7 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(items[4].values[0], "Venta bici")
         self.assertEqual(items[4].values[1], "MercadoPago")
         self.assertEqual(items[4].values[3], "")
-        self.assertEqual(items[5].values[1:4], ("Banco", "Notebook", Decimal("600000")))
+        self.assertEqual(items[5].values[1:4], ("Banco", "Notebook", Decimal(600000)))
         self.assertEqual(items[6].values[1:3], ("Juan Pérez", "Préstamo personal"))
         self.assertEqual(items[6].values[0], date(2026, 10, 1))
 
@@ -208,14 +208,14 @@ class MessageTests(unittest.TestCase):
             TODAY,
         )
         self.assertEqual(edits[0].row, 12)
-        self.assertEqual(edits[0].updates, {3: Decimal("3"), 4: Decimal("1500")})
+        self.assertEqual(edits[0].updates, {3: Decimal(3), 4: Decimal(1500)})
         self.assertEqual(edits[1].row, 13)
         self.assertEqual(edits[1].updates, {
             0: "Pan integral", 1: "ali", 3: None, 6: "mp", 2: date(2026, 10, 1),
         })
 
         inc = parse_row_edits("5- | mp | 900000 | -", "Ingresos", TODAY)[0]
-        self.assertEqual(inc.updates, {1: "mp", 4: Decimal("900000"), 3: ""})
+        self.assertEqual(inc.updates, {1: "mp", 4: Decimal(900000), 3: ""})
 
         debt = parse_row_edits("4- | | | | 2", "Deudas", TODAY)[0]
         self.assertEqual(debt.updates, {5: 2})
