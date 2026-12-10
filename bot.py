@@ -7,14 +7,20 @@ from collections import Counter
 from datetime import datetime
 
 from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 from telegram.request import HTTPXRequest
 
 from config import Config
 from messages import (
-    AdjustmentQuery,
     DEFAULT_ACCOUNT,
     HELP_TEXT,
+    AdjustmentQuery,
     InputError,
     ShowQuery,
     SummaryQuery,
@@ -26,7 +32,13 @@ from messages import (
     parse_show_query,
     parse_summary_query,
 )
-from sheets import ACCOUNT_COLUMNS, SheetLayoutError, SheetsStore, SummaryRow, suggest_shortcuts
+from sheets import (
+    ACCOUNT_COLUMNS,
+    SheetLayoutError,
+    SheetsStore,
+    SummaryRow,
+    suggest_shortcuts,
+)
 
 logger = logging.getLogger(__name__)
 ROW_EDIT_PREFIX = re.compile(r"^\d+\s*-")
@@ -101,7 +113,7 @@ async def _send_dropdown_list(
 ) -> None:
     try:
         items = await asyncio.to_thread(fetch_fn)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.error(error_log, type(exc).__name__)
         await send_text(update, error_msg)
         return
@@ -213,7 +225,7 @@ async def _handle_summary(update: Update, context: ContextTypes.DEFAULT_TYPE, qu
     except InputError as exc:
         await send_text(update, str(exc))
         return
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.error("Error al leer Resumen en Sheets (%s)", type(exc).__name__)
         await send_text(update, "No pude leer el resumen desde Google Sheets.")
         return
@@ -225,7 +237,7 @@ async def _append_expense_balances(reply: str, store: SheetsStore, movements: li
         return reply
     try:
         balances = await asyncio.to_thread(store.expense_balances, movements)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.warning("No se pudo leer el balance en Resumen (%s)", type(exc).__name__)
         balances = []
     if not balances:
@@ -245,7 +257,7 @@ async def _handle_adjustment(update: Update, context: ContextTypes.DEFAULT_TYPE,
     except InputError as exc:
         await send_text(update, str(exc))
         return
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.error("Error al guardar ajuste en Sheets (%s)", type(exc).__name__)
         await send_text(update,
             "No pude confirmar el guardado del ajuste en Google Sheets. Revisá el documento antes de reenviar: "
@@ -270,7 +282,7 @@ async def _handle_show(update: Update, context: ContextTypes.DEFAULT_TYPE, query
     except InputError as exc:
         await send_text(update, str(exc))
         return
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.error("Error al leer filas en Sheets (%s)", type(exc).__name__)
         await send_text(update, "No pude leer las filas desde Google Sheets.")
         return
@@ -316,7 +328,7 @@ async def _handle_row_edits(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     except InputError as exc:
         await send_text(update, str(exc))
         return
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.error("Error al editar filas en Sheets (%s)", type(exc).__name__)
         await send_text(update,
             "No pude confirmar la edición en Google Sheets. Revisá el documento antes de reenviar."
@@ -399,7 +411,7 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except InputError as exc:
         await send_text(update, str(exc))
         return
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         # No registrar el mensaje financiero, tokens ni respuestas de Google.
         logger.error("Error al guardar en Sheets (%s)", type(exc).__name__)
         await send_text(update,
@@ -466,7 +478,7 @@ def main() -> None:
         store = SheetsStore(config)
     except SheetLayoutError as exc:
         raise SystemExit(str(exc)) from None
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         raise SystemExit(
             f"No se pudo conectar a Google Sheets ({type(exc).__name__}). "
             "Revisá las credenciales, las APIs habilitadas y el permiso de Editor sobre el documento."

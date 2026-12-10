@@ -1,25 +1,25 @@
 """Persistencia atómica en las hojas de la plantilla de gastos."""
 
+import re
+import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
-import re
-import time
-import unicodedata
 
 import gspread
 from google.oauth2.service_account import Credentials
 
 from config import Config
 from messages import (
-    AdjustmentQuery,
     DEFAULT_ACCOUNT,
     HEADERS,
+    SHOW_FORMATS,
+    AdjustmentQuery,
     InputError,
     Movement,
     RowEdit,
-    SHOW_FORMATS,
     SummaryQuery,
 )
 
@@ -352,9 +352,9 @@ def resolve_summary_months(query: str, available_months: list[str]) -> list[str]
     matches = []
     for month in available_months:
         norm_month = _normalize_text(month)
-        if norm_month.startswith(norm_query):
-            matches.append(month)
-        elif norm_month == "setiembre" and "septiembre".startswith(norm_query):
+        if norm_month.startswith(norm_query) or (
+            norm_month == "setiembre" and "septiembre".startswith(norm_query)
+        ):
             matches.append(month)
     return matches
 

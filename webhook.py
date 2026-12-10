@@ -65,8 +65,8 @@ def _shutdown_app() -> None:
     if _ptb_app is not None and _ptb_loop is not None and not _ptb_loop.is_closed():
         try:
             _ptb_loop.run_until_complete(_ptb_app.shutdown())
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Error al cerrar aplicación (%s)", type(exc).__name__)
     if _ptb_loop is not None and not _ptb_loop.is_closed():
         _ptb_loop.close()
     _ptb_app = None
@@ -87,8 +87,8 @@ def process_payload(config: Config, store: SheetsStore, payload: dict) -> None:
             except Exception:
                 try:
                     loop.run_until_complete(ptb_app.shutdown())
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Error al limpiar inicialización fallida (%s)", type(exc).__name__)
                 loop.close()
                 raise
             _ptb_loop = loop
@@ -125,7 +125,7 @@ def application(environ: dict, start_response) -> list[bytes]:
 
     try:
         config, store = get_runtime()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.error("Error al inicializar el bot para webhook (%s)", type(exc).__name__)
         return _respond(start_response, "503 Service Unavailable", "service unavailable")
 
@@ -154,7 +154,7 @@ def application(environ: dict, start_response) -> list[bytes]:
 
     try:
         process_payload(config, store, payload)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.error("Error al procesar webhook (%s)", type(exc).__name__)
         return _respond(start_response, "500 Internal Server Error", "internal error")
 

@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
-
 HELP_TEXT = """Registro de gastos, ingresos y deudas
 
 Cada línea es un movimiento. Separá los campos con |, ; o doble espacio ("  ").
@@ -336,7 +335,7 @@ def number(text: str, label: str, *, allow_zero: bool = False) -> Decimal:
         result = Decimal(normalized)
     except InvalidOperation as exc:
         raise InputError(f"{label}: número inválido.") from exc
-    if result > Decimal("1000000000000") or result < 0 or (result == 0 and not allow_zero):
+    if result > Decimal(1000000000000) or result < 0 or (result == 0 and not allow_zero):
         raise InputError(f"{label}: debe ser {'mayor o igual a' if allow_zero else 'mayor que'} 0 y no superar 1 billón.")
     return result
 
