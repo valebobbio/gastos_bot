@@ -3,6 +3,7 @@ import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from zoneinfo import ZoneInfo
 
 import webhook
 
@@ -23,38 +24,46 @@ def call_wsgi(method: str, path: str, *, body: bytes = b"", headers: dict[str, s
         captured["headers"] = dict(response_headers)
 
     chunks = webhook.application(environ, start_response)
-    return captured["status"], b"".join(chunks).decode("utf-8")
+    return captured["status"], b"".join(chunks).decode("utf-8"), captured["headers"]
 
 
 class WebhookTests(unittest.TestCase):
     def make_runtime(self, *, secret="mi_secreto_123"):
-        config = SimpleNamespace(webhook_secret=secret)
+        config = SimpleNamespace(
+            webhook_secret=secret,
+            telegram_token="123:fake",
+            allowed_users=frozenset({123}),
+            timezone=ZoneInfo("UTC"),
+            spreadsheet_name="2026",
+        )
         store = Mock()
+        store.save.return_value = True
+        store.expense_balances.return_value = []
         return config, store
 
     def test_health_and_routing(self):
-        status, body = call_wsgi("GET", "/health")
+        status, body, _ = call_wsgi("GET", "/health")
         self.assertEqual(status, "200 OK")
         self.assertEqual(body, "ok")
 
-        status, _ = call_wsgi("GET", "/otro")
+        status, _, _ = call_wsgi("GET", "/otro")
         self.assertEqual(status, "404 Not Found")
 
-        status, _ = call_wsgi("GET", "/webhook")
+        status, _, _ = call_wsgi("GET", "/webhook")
         self.assertEqual(status, "405 Method Not Allowed")
 
     def test_webhook_rejects_missing_or_wrong_secret(self):
         runtime = self.make_runtime(secret="secreto_correcto")
         with patch.object(webhook, "get_runtime", return_value=runtime), \
              patch.object(webhook, "process_payload") as processor:
-            status, _ = call_wsgi("POST", "/webhook", body=b"{}")
+            status, _, _ = call_wsgi("POST", "/webhook", body=b"{}")
             self.assertEqual(status, "403 Forbidden")
-            status, _ = call_wsgi(
+            status, _, _ = call_wsgi(
                 "POST", "/webhook", body=b"{}",
                 headers={"HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN": "incorrecto"},
             )
             self.assertEqual(status, "403 Forbidden")
-            status, _ = call_wsgi(
+            status, _, _ = call_wsgi(
                 "POST", "/webhook", body=b"{}",
                 headers={"HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN": "ñandú"},
             )
@@ -66,7 +75,7 @@ class WebhookTests(unittest.TestCase):
         with patch.object(webhook, "get_runtime", return_value=runtime), \
              patch.object(webhook, "process_payload") as processor:
             with self.assertLogs("webhook", level="ERROR"):
-                status, _ = call_wsgi("POST", "/webhook", body=b"{}")
+                status, _, _ = call_wsgi("POST", "/webhook", body=b"{}")
             self.assertEqual(status, "503 Service Unavailable")
             processor.assert_not_called()
 
@@ -74,47 +83,87 @@ class WebhookTests(unittest.TestCase):
         runtime = self.make_runtime(secret="ok")
         with patch.object(webhook, "get_runtime", return_value=runtime), \
              patch.object(webhook, "process_payload") as processor:
-            status, _ = call_wsgi(
+            status, _, _ = call_wsgi(
                 "POST", "/webhook", body=b"no-es-json",
                 headers={"HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN": "ok"},
             )
             self.assertEqual(status, "400 Bad Request")
             processor.assert_not_called()
 
-    def test_webhook_processes_valid_payload(self):
+    def test_webhook_returns_inline_json_without_outbound_telegram_call(self):
         config, store = self.make_runtime(secret="ok_secret")
-        payload = {"update_id": 1, "message": {"message_id": 10, "text": "resumen"}}
+        store.last_rows.return_value = [(5, ["Trabajo", "Itaú", "850000", "Sueldo", "01/12/2026"])]
+        payload = {
+            "update_id": 1,
+            "message": {
+                "message_id": 42,
+                "date": 1700000000,
+                "chat": {"id": 123, "type": "private"},
+                "from": {"id": 123, "is_bot": False, "first_name": "Valen"},
+                "text": "mostrar ingresos 2",
+            },
+        }
         with patch.object(webhook, "get_runtime", return_value=(config, store)), \
-             patch.object(webhook, "process_payload") as processor:
-            status, body = call_wsgi(
+             patch.object(webhook, "_send_extra_chunks", new=AsyncMock()) as extra:
+            status, body, headers = call_wsgi(
                 "POST", "/webhook",
                 body=json.dumps(payload).encode("utf-8"),
                 headers={"HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN": "ok_secret"},
             )
-            self.assertEqual(status, "200 OK")
-            self.assertEqual(body, "ok")
-            processor.assert_called_once_with(config, store, payload)
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+        data = json.loads(body)
+        self.assertEqual(data["method"], "sendMessage")
+        self.assertEqual(data["chat_id"], 123)
+        self.assertEqual(data["reply_parameters"]["message_id"], 42)
+        self.assertIn("Ingresos (fila-", data["text"])
+        self.assertIn("5- Trabajo | Itaú | 850000 | Sueldo | 01/12/2026", data["text"])
+        extra.assert_not_awaited()
 
-    def test_process_payload_reuses_initialized_application(self):
-        webhook._shutdown_app()
-        fake_app = Mock()
-        fake_app.bot = Mock()
-        fake_app.initialize = AsyncMock()
-        fake_app.process_update = AsyncMock()
-        fake_app.shutdown = AsyncMock()
+    def test_webhook_routes_slash_commands_inline(self):
         config, store = self.make_runtime(secret="ok_secret")
-        payload = {"update_id": 1}
-        try:
-            with patch.object(webhook, "build_application", return_value=fake_app) as builder, \
-                 patch.object(webhook.Update, "de_json", return_value="fake_update"):
-                webhook.process_payload(config, store, payload)
-                webhook.process_payload(config, store, {"update_id": 2})
-                builder.assert_called_once_with(config, store, use_updater=False)
-                fake_app.initialize.assert_awaited_once()
-                self.assertEqual(fake_app.process_update.await_count, 2)
-        finally:
-            webhook._shutdown_app()
-            fake_app.shutdown.assert_awaited_once()
+        payload = {
+            "update_id": 2,
+            "message": {
+                "message_id": 43,
+                "date": 1700000000,
+                "chat": {"id": 123, "type": "private"},
+                "from": {"id": 123, "is_bot": False, "first_name": "Valen"},
+                "text": "/help",
+            },
+        }
+        with patch.object(webhook, "get_runtime", return_value=(config, store)):
+            status, body, _ = call_wsgi(
+                "POST", "/webhook",
+                body=json.dumps(payload).encode("utf-8"),
+                headers={"HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN": "ok_secret"},
+            )
+        self.assertEqual(status, "200 OK")
+        data = json.loads(body)
+        self.assertEqual(data["method"], "sendMessage")
+        self.assertIn("/ayuda", data["text"])
+
+    def test_webhook_multi_chunk_falls_back_to_first_chunk_if_outbound_fails(self):
+        config, store = self.make_runtime(secret="ok_secret")
+        payload = {
+            "update_id": 3,
+            "message": {
+                "message_id": 44,
+                "date": 1700000000,
+                "chat": {"id": 123, "type": "private"},
+                "from": {"id": 123, "is_bot": False, "first_name": "Valen"},
+                "text": "mostrar - 50",
+            },
+        }
+        with patch.object(webhook, "dispatch_webhook_update", new=AsyncMock(return_value=["parte 1", "parte 2"])), \
+             patch.object(webhook, "_send_extra_chunks", new=AsyncMock(return_value=False)):
+            result = webhook.process_payload(config, store, payload)
+        self.assertEqual(result["text"], "parte 1")
+
+        with patch.object(webhook, "dispatch_webhook_update", new=AsyncMock(return_value=["parte 1", "parte 2"])), \
+             patch.object(webhook, "_send_extra_chunks", new=AsyncMock(return_value=True)):
+            result2 = webhook.process_payload(config, store, payload)
+        self.assertEqual(result2["text"], "parte 2")
 
 
 if __name__ == "__main__":

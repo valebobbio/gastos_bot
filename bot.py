@@ -4,7 +4,9 @@ import asyncio
 import logging
 import re
 from collections import Counter
+from contextvars import ContextVar
 from datetime import datetime
+from types import SimpleNamespace
 
 from telegram import Update
 from telegram.error import NetworkError
@@ -45,6 +47,7 @@ logger = logging.getLogger(__name__)
 ROW_EDIT_PREFIX = re.compile(r"^\d+\s*-")
 TELEGRAM_RETRY_DELAYS = (0.5, 1.0, 2.0)
 _last_shown_sheet: dict[int, str] = {}
+_inline_replies: ContextVar[list[str] | None] = ContextVar("_inline_replies", default=None)
 
 
 class RetryingHTTPXRequest(HTTPXRequest):
@@ -95,9 +98,15 @@ def _split_chunks(text: str, *, limit: int = 3500, header: str = "") -> list[str
 
 async def send_text(update: Update, text: str, *, repeat_header: str = "") -> None:
     """Telegram admite como máximo 4096 caracteres por mensaje."""
-    if update.effective_message:
-        for chunk in _split_chunks(text, header=repeat_header):
-            await update.effective_message.reply_text(chunk)
+    if not update.effective_message:
+        return
+    chunks = _split_chunks(text, header=repeat_header)
+    captured = _inline_replies.get()
+    if captured is not None:
+        captured.extend(chunks)
+        return
+    for chunk in chunks:
+        await update.effective_message.reply_text(chunk)
 
 
 def is_private(update: Update) -> bool:
@@ -468,6 +477,44 @@ async def unsupported(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error("Error del bot (%s)", type(context.error).__name__)
+
+
+async def dispatch_webhook_update(update: Update, config: Config, store: SheetsStore) -> list[str]:
+    """Despacha un Update en modo webhook capturando las respuestas sin llamar a Telegram."""
+    message = update.effective_message
+    if message is None:
+        return []
+    context = SimpleNamespace(
+        application=SimpleNamespace(
+            bot_data={"config": config, "store": store, "write_lock": asyncio.Lock()}
+        )
+    )
+    captured: list[str] = []
+    token = _inline_replies.set(captured)
+    try:
+        text = message.text
+        if not text:
+            await unsupported(update, context)
+        elif text.startswith("/"):
+            head = re.split(r"[\s|;]", text, maxsplit=1)[0]
+            cmd = head.lower().lstrip("/").split("@", 1)[0]
+            if cmd == "id":
+                await identity(update, context)
+            elif cmd in ("start", "help", "ayuda"):
+                await help_command(update, context)
+            elif cmd == "cuentas":
+                await accounts_command(update, context)
+            elif cmd == "tipos":
+                await types_command(update, context)
+            elif cmd in ("resumen", "ajuste", "mostrar", "gasto", "egreso", "ingreso", "deuda"):
+                await register(update, context)
+            else:
+                await unsupported(update, context)
+        else:
+            await register(update, context)
+    finally:
+        _inline_replies.reset(token)
+    return captured
 
 
 def build_application(config: Config, store: SheetsStore, *, use_updater: bool = True) -> Application:

@@ -5,7 +5,7 @@ En el archivo WSGI de PythonAnywhere:
     sys.path.insert(0, "/home/TU_USUARIO/gastos_bot")
     from webhook import application
 
-Desde la consola Bash de PythonAnywhere:
+Desde la consola Bash (o desde tu PC local con TELEGRAM_WEBHOOK_URL/SECRET en .env):
     python3 webhook.py generate-secret
     python3 webhook.py set
     python3 webhook.py info
@@ -13,7 +13,6 @@ Desde la consola Bash de PythonAnywhere:
 """
 
 import asyncio
-import atexit
 import hmac
 import json
 import logging
@@ -22,9 +21,9 @@ import secrets
 import sys
 import threading
 
-from telegram import Bot, Update
+from telegram import Bot, ReplyParameters, Update
 
-from bot import RetryingHTTPXRequest, build_application
+from bot import RetryingHTTPXRequest, dispatch_webhook_update
 from config import Config
 from sheets import SheetsStore
 
@@ -36,8 +35,6 @@ SECRET_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 _init_lock = threading.Lock()
 _request_lock = threading.Lock()
 _runtime: tuple[Config, SheetsStore] | None = None
-_ptb_loop: asyncio.AbstractEventLoop | None = None
-_ptb_app = None
 
 
 def _configure_logging() -> None:
@@ -59,48 +56,65 @@ def get_runtime() -> tuple[Config, SheetsStore]:
     return _runtime
 
 
-def _shutdown_app() -> None:
-    global _ptb_loop, _ptb_app
-    if _ptb_app is not None and _ptb_loop is not None and not _ptb_loop.is_closed():
-        try:
-            _ptb_loop.run_until_complete(_ptb_app.shutdown())
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Error al cerrar aplicación (%s)", type(exc).__name__)
-    if _ptb_loop is not None and not _ptb_loop.is_closed():
-        _ptb_loop.close()
-    _ptb_app = None
-    _ptb_loop = None
+def _build_inline_reply(chat_id: int, message_id: int, text: str) -> dict:
+    return {
+        "method": "sendMessage",
+        "chat_id": chat_id,
+        "text": text,
+        "reply_parameters": {
+            "message_id": message_id,
+            "allow_sending_without_reply": True,
+        },
+    }
 
 
-atexit.register(_shutdown_app)
+async def _send_extra_chunks(config: Config, chat_id: int, message_id: int, chunks: list[str]) -> bool:
+    """Envía bloques adicionales (cuando un mensaje supera 3500 caracteres) por la API saliente."""
+    request = RetryingHTTPXRequest(connection_pool_size=4, connect_timeout=10.0, read_timeout=15.0)
+    try:
+        async with Bot(token=config.telegram_token, request=request) as bot:
+            for chunk in chunks:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=chunk,
+                    reply_parameters=ReplyParameters(
+                        message_id=message_id,
+                        allow_sending_without_reply=True,
+                    ),
+                )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("No se pudieron enviar bloques extra por API saliente (%s)", type(exc).__name__)
+        return False
 
 
-def process_payload(config: Config, store: SheetsStore, payload: dict) -> None:
-    global _ptb_loop, _ptb_app
+async def _process_payload_async(config: Config, store: SheetsStore, payload: dict) -> dict | None:
+    update = Update.de_json(payload, None)
+    if update is None or update.effective_message is None or update.effective_chat is None:
+        return None
+    chunks = await dispatch_webhook_update(update, config, store)
+    if not chunks:
+        return None
+    chat_id = update.effective_chat.id
+    message_id = update.effective_message.message_id
+    if len(chunks) == 1:
+        # Respuesta inline en el 200 OK del webhook: cero llamadas salientes a Telegram.
+        return _build_inline_reply(chat_id, message_id, chunks[0])
+    # Si hay varios bloques (ej. mostrar - 50), intentamos enviar los primeros en orden y devolver el último inline.
+    if await _send_extra_chunks(config, chat_id, message_id, chunks[:-1]):
+        return _build_inline_reply(chat_id, message_id, chunks[-1])
+    return _build_inline_reply(chat_id, message_id, chunks[0])
+
+
+def process_payload(config: Config, store: SheetsStore, payload: dict) -> dict | None:
     with _request_lock:
-        if _ptb_app is None or _ptb_loop is None or _ptb_loop.is_closed():
-            loop = asyncio.new_event_loop()
-            ptb_app = build_application(config, store, use_updater=False)
-            try:
-                loop.run_until_complete(ptb_app.initialize())
-            except Exception:
-                try:
-                    loop.run_until_complete(ptb_app.shutdown())
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("Error al limpiar inicialización fallida (%s)", type(exc).__name__)
-                loop.close()
-                raise
-            _ptb_loop = loop
-            _ptb_app = ptb_app
-        update = Update.de_json(payload, _ptb_app.bot)
-        if update is not None:
-            _ptb_loop.run_until_complete(_ptb_app.process_update(update))
+        return asyncio.run(_process_payload_async(config, store, payload))
 
 
-def _respond(start_response, status: str, body: str) -> list[bytes]:
+def _respond(start_response, status: str, body: str, *, content_type: str = "text/plain; charset=utf-8") -> list[bytes]:
     data = body.encode("utf-8")
     start_response(status, [
-        ("Content-Type", "text/plain; charset=utf-8"),
+        ("Content-Type", content_type),
         ("Content-Length", str(len(data))),
     ])
     return [data]
@@ -152,11 +166,18 @@ def application(environ: dict, start_response) -> list[bytes]:
         return _respond(start_response, "400 Bad Request", "invalid payload")
 
     try:
-        process_payload(config, store, payload)
+        inline_reply = process_payload(config, store, payload)
     except Exception as exc:  # noqa: BLE001
         logger.error("Error al procesar webhook (%s)", type(exc).__name__)
         return _respond(start_response, "500 Internal Server Error", "internal error")
 
+    if inline_reply is not None:
+        return _respond(
+            start_response,
+            "200 OK",
+            json.dumps(inline_reply, ensure_ascii=False),
+            content_type="application/json; charset=utf-8",
+        )
     return _respond(start_response, "200 OK", "ok")
 
 
