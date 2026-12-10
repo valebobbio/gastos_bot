@@ -122,10 +122,23 @@ También se aceptan `/gasto | ...`, `/ingreso | ...`, `/deuda | ...` y `egreso |
 
 Comandos: `/start`, `/ayuda`, `/help` y `/id`. Solo se registran movimientos en chats privados de usuarios autorizados.
 
-## Pruebas
+## Pruebas y verificación antes de un PR
+
+Usá el Python del entorno virtual `.venv` (no el `python3` del sistema) para evitar errores de módulos faltantes. Antes de hacer `push` o abrir un PR, corré las mismas validaciones que ejecuta GitHub Actions (`.github/workflows/ci.yml`):
 
 ```bash
-python3 -m unittest discover -s tests -v
+# Instalar ruff una sola vez en el entorno virtual (solo para desarrollo local)
+.venv/bin/pip install ruff
+
+# Linter y pruebas unitarias
+.venv/bin/ruff check .
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Si `ruff` reporta detalles auto-arreglables (como orden de imports), podés corregirlos con:
+
+```bash
+.venv/bin/ruff check --fix .
 ```
 
 Las pruebas no necesitan tokens ni acceso a Telegram/Google. No compartas `.env` ni `credentials.json`: contienen secretos y están excluidos en `.gitignore`.
