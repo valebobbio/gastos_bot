@@ -21,17 +21,13 @@ También podés guardar el JSON completo en `GOOGLE_SERVICE_ACCOUNT_JSON` dentro
 
 ## 2. Configurar y ejecutar
 
-Creá el bot con **@BotFather** en Telegram y completá el `.env` que ya está incluido:
+Creá el bot con **@BotFather** en Telegram, copiá la plantilla `.env.example` como `.env` y completá tus datos:
 
-```dotenv
-TELEGRAM_BOT_TOKEN=tu_token_de_botfather
-TELEGRAM_ALLOWED_USER_IDS=123456789
-GOOGLE_SPREADSHEET_NAME=2026
-GOOGLE_SPREADSHEET_ID=
-GOOGLE_SERVICE_ACCOUNT_FILE=credentials.json
-GOOGLE_SERVICE_ACCOUNT_JSON=
-BOT_TIMEZONE=America/Argentina/Buenos_Aires
+```bash
+cp .env.example .env
 ```
+
+*(En Windows PowerShell: `Copy-Item .env.example .env`)*. Luego editá `.env` con tu token, tu ID de Telegram y los datos de tu planilla.
 
 `GOOGLE_SPREADSHEET_ID` es opcional. Es el texto entre `/d/` y `/edit` de la URL del documento. Usalo si hay varios documentos llamados 2026; tiene prioridad sobre el nombre.
 
