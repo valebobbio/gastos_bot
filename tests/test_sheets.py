@@ -64,6 +64,9 @@ class SheetTests(unittest.TestCase):
     def test_values_are_typed_and_text_is_not_a_formula(self):
         self.assertEqual(cell_data("=HYPERLINK(\"url\")")["userEnteredValue"], {"stringValue": '=HYPERLINK("url")'})
         self.assertEqual(cell_data(Decimal("1500.50"))["userEnteredValue"], {"numberValue": 1500.5})
+        self.assertEqual(cell_data(Decimal("1500.50"))["userEnteredFormat"]["numberFormat"]["pattern"], "#,##0.00")
+        self.assertEqual(cell_data(Decimal("0.108"))["userEnteredValue"], {"numberValue": 0.108})
+        self.assertEqual(cell_data(Decimal("0.108"))["userEnteredFormat"]["numberFormat"]["pattern"], "#,##0.####")
         self.assertEqual(cell_data(date(2026, 10, 2))["userEnteredValue"], {"numberValue": 46297})
         self.assertEqual(cell_data(date(2026, 10, 2))["userEnteredFormat"]["numberFormat"]["type"], "DATE")
 

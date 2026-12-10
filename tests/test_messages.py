@@ -255,6 +255,25 @@ class MessageTests(unittest.TestCase):
             with self.subTest(mistyped=mistyped), self.assertRaises(InputError):
                 parse_message(mistyped, TODAY)
 
+    def test_quantity_supports_up_to_four_decimals(self):
+        items = parse_message(
+            "carne picada; comida; 0,108; 369; -\n"
+            "cebolla; comida; 0,258; 99; -\n"
+            "especias; comida; 0.0125; 500; -",
+            TODAY,
+        )
+        self.assertEqual(
+            [item.values[3] for item in items],
+            [Decimal("0.108"), Decimal("0.258"), Decimal("0.0125")],
+        )
+        edit = parse_row_edits("12- | | 0,108", "Egresos", TODAY)[0]
+        self.assertEqual(edit.updates, {3: Decimal("0.108")})
+        # Los precios siguen limitados a 2 decimales.
+        with self.assertRaises(InputError):
+            parse_message("carne; comida; 1; 1.500; -", TODAY)
+        with self.assertRaises(InputError):
+            parse_message("carne; comida; 0,12345; 100; -", TODAY)
+
 
 if __name__ == "__main__":
     unittest.main()

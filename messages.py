@@ -244,7 +244,7 @@ def parse_row_edit_line(line: str, sheet: str, today: date) -> RowEdit:
         if category:
             updates[1] = required(category, "Tipo")
         if quantity:
-            updates[3] = None if quantity == "-" else number(quantity, "Cantidad", allow_zero=True)
+            updates[3] = None if quantity == "-" else number(quantity, "Cantidad", allow_zero=True, max_decimals=4)
         if price:
             updates[4] = number(price, "Precio unitario")
         if origin:
@@ -321,14 +321,14 @@ class Movement:
         return values
 
 
-def number(text: str, label: str, *, allow_zero: bool = False) -> Decimal:
+def number(text: str, label: str, *, allow_zero: bool = False, max_decimals: int = 2) -> Decimal:
     text = text.strip()
     # Con coma: formato español, puntos de miles estrictamente agrupados.
     if "," in text:
-        valid = re.fullmatch(r"(?:\d+|\d{1,3}(?:\.\d{3})+),\d{1,2}", text)
+        valid = re.fullmatch(rf"(?:\d+|\d{{1,3}}(?:\.\d{{3}})+),\d{{1,{max_decimals}}}", text)
         normalized = text.replace(".", "").replace(",", ".")
     else:
-        valid = re.fullmatch(r"\d+(?:\.\d{1,2})?", text)
+        valid = re.fullmatch(rf"\d+(?:\.\d{{1,{max_decimals}}})?", text)
         normalized = text
     if not valid:
         raise InputError(f"{label}: número inválido. Usá 1500, 1500,50 o 1.500,50.")
@@ -406,7 +406,7 @@ def parse_line(line: str, today: date) -> Movement:
         product, category, quantity, price, origin = fields
         return Movement("Egresos", (
             required(product, "Producto"), required(category, "Tipo"), when,
-            None if not quantity or quantity == "-" else number(quantity, "Cantidad", allow_zero=True),
+            None if not quantity or quantity == "-" else number(quantity, "Cantidad", allow_zero=True, max_decimals=4),
             number(price, "Precio unitario"),
             None, DEFAULT_ACCOUNT if not origin or origin == "-" else origin,
         ))

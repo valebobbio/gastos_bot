@@ -421,11 +421,15 @@ def cell_data(value, *, formula: bool = False) -> dict:
             "userEnteredFormat": {"numberFormat": {"type": "DATE", "pattern": "dd/mm/yyyy"}},
         }
     if isinstance(value, (Decimal, int, float)):
+        if isinstance(value, int):
+            pattern = "0"
+        elif isinstance(value, Decimal) and isinstance(exp := value.normalize().as_tuple().exponent, int) and exp < -2:
+            pattern = "#,##0.####"
+        else:
+            pattern = "#,##0.00"
         return {
             "userEnteredValue": {"numberValue": float(value)},
-            "userEnteredFormat": {"numberFormat": {
-                "type": "NUMBER", "pattern": "0" if isinstance(value, int) else "#,##0.00",
-            }},
+            "userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": pattern}},
         }
     # stringValue evita interpretar productos/comentarios que comiencen con =.
     return {"userEnteredValue": {"stringValue": "" if value is None else str(value)}}
