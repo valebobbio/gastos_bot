@@ -290,25 +290,30 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_retrying_httpx_request_recovers_from_proxy_errors(self):
         req = RetryingHTTPXRequest(retry_delays=(0.0, 0.0, 0.0))
-        with patch.object(
-            HTTPXRequest,
-            "do_request",
-            new=AsyncMock(side_effect=[NetworkError("503"), (503, b"unavailable"), (200, b"ok")]),
-        ) as mocked:
-            with self.assertLogs("bot", level="WARNING"):
-                result = await req.do_request("https://api.telegram.org/botX/sendMessage", "POST")
+        with (
+            patch.object(
+                HTTPXRequest,
+                "do_request",
+                new=AsyncMock(side_effect=[NetworkError("503"), (503, b"unavailable"), (200, b"ok")]),
+            ) as mocked,
+            self.assertLogs("bot", level="WARNING"),
+        ):
+            result = await req.do_request("https://api.telegram.org/botX/sendMessage", "POST")
         self.assertEqual(result, (200, b"ok"))
         self.assertEqual(mocked.await_count, 3)
 
     async def test_retrying_httpx_request_raises_after_exhausting_retries(self):
         req = RetryingHTTPXRequest(retry_delays=(0.0, 0.0))
-        with patch.object(
-            HTTPXRequest,
-            "do_request",
-            new=AsyncMock(side_effect=NetworkError("503")),
-        ) as mocked:
-            with self.assertLogs("bot", level="WARNING"), self.assertRaises(NetworkError):
-                await req.do_request("https://api.telegram.org/botX/getMe", "POST")
+        with (
+            patch.object(
+                HTTPXRequest,
+                "do_request",
+                new=AsyncMock(side_effect=NetworkError("503")),
+            ) as mocked,
+            self.assertLogs("bot", level="WARNING"),
+            self.assertRaises(NetworkError),
+        ):
+            await req.do_request("https://api.telegram.org/botX/getMe", "POST")
         self.assertEqual(mocked.await_count, 3)
 
 
