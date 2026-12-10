@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime
 
 from telegram import Update
+from telegram.error import NetworkError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -42,7 +43,31 @@ from sheets import (
 
 logger = logging.getLogger(__name__)
 ROW_EDIT_PREFIX = re.compile(r"^\d+\s*-")
+TELEGRAM_RETRY_DELAYS = (0.5, 1.0, 2.0)
 _last_shown_sheet: dict[int, str] = {}
+
+
+class RetryingHTTPXRequest(HTTPXRequest):
+    """Reintenta errores transitorios de red/proxy (ej. 503 en PythonAnywhere)."""
+
+    def __init__(self, *args, retry_delays: tuple[float, ...] = TELEGRAM_RETRY_DELAYS, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._retry_delays = retry_delays
+
+    async def do_request(self, *args, **kwargs) -> tuple[int, bytes]:
+        for attempt, delay in enumerate(self._retry_delays, 1):
+            try:
+                status, payload = await super().do_request(*args, **kwargs)
+            except NetworkError:
+                logger.warning("Reintentando llamada a Telegram tras NetworkError (intento %d)", attempt)
+                await asyncio.sleep(delay)
+                continue
+            if status in (502, 503, 504):
+                logger.warning("Reintentando llamada a Telegram tras HTTP %d (intento %d)", status, attempt)
+                await asyncio.sleep(delay)
+                continue
+            return status, payload
+        return await super().do_request(*args, **kwargs)
 
 
 def _split_chunks(text: str, *, limit: int = 3500, header: str = "") -> list[str]:
@@ -449,8 +474,10 @@ def build_application(config: Config, store: SheetsStore, *, use_updater: bool =
     builder = Application.builder().token(config.telegram_token).concurrent_updates(False)
     if not use_updater:
         builder = builder.updater(None).request(
-            HTTPXRequest(connection_pool_size=8, connect_timeout=10.0, read_timeout=15.0)
+            RetryingHTTPXRequest(connection_pool_size=8, connect_timeout=10.0, read_timeout=15.0)
         )
+    else:
+        builder = builder.request(RetryingHTTPXRequest())
     app = builder.build()
     app.bot_data.update(config=config, store=store, write_lock=asyncio.Lock())
     app.add_handler(CommandHandler("id", identity))

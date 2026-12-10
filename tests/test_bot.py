@@ -3,11 +3,15 @@ import unittest
 from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
+
+from telegram.error import NetworkError
+from telegram.request import HTTPXRequest
 
 import bot
 from bot import (
+    RetryingHTTPXRequest,
     _split_chunks,
     accounts_command,
     identity,
@@ -283,6 +287,29 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         for chunk in chunks:
             self.assertLessEqual(len(chunk), 220)
             self.assertTrue(chunk.startswith(header + "\n"))
+
+    async def test_retrying_httpx_request_recovers_from_proxy_errors(self):
+        req = RetryingHTTPXRequest(retry_delays=(0.0, 0.0, 0.0))
+        with patch.object(
+            HTTPXRequest,
+            "do_request",
+            new=AsyncMock(side_effect=[NetworkError("503"), (503, b"unavailable"), (200, b"ok")]),
+        ) as mocked:
+            with self.assertLogs("bot", level="WARNING"):
+                result = await req.do_request("https://api.telegram.org/botX/sendMessage", "POST")
+        self.assertEqual(result, (200, b"ok"))
+        self.assertEqual(mocked.await_count, 3)
+
+    async def test_retrying_httpx_request_raises_after_exhausting_retries(self):
+        req = RetryingHTTPXRequest(retry_delays=(0.0, 0.0))
+        with patch.object(
+            HTTPXRequest,
+            "do_request",
+            new=AsyncMock(side_effect=NetworkError("503")),
+        ) as mocked:
+            with self.assertLogs("bot", level="WARNING"), self.assertRaises(NetworkError):
+                await req.do_request("https://api.telegram.org/botX/getMe", "POST")
+        self.assertEqual(mocked.await_count, 3)
 
 
 if __name__ == "__main__":

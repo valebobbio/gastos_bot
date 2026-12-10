@@ -23,9 +23,8 @@ import sys
 import threading
 
 from telegram import Bot, Update
-from telegram.request import HTTPXRequest
 
-from bot import build_application
+from bot import RetryingHTTPXRequest, build_application
 from config import Config
 from sheets import SheetsStore
 
@@ -163,7 +162,7 @@ def application(environ: dict, start_response) -> list[bytes]:
 
 async def _manage_webhook(action: str) -> None:
     config = Config.load()
-    request = HTTPXRequest(connection_pool_size=4, connect_timeout=10.0, read_timeout=15.0)
+    request = RetryingHTTPXRequest(connection_pool_size=4, connect_timeout=10.0, read_timeout=15.0)
     async with Bot(token=config.telegram_token, request=request) as bot:
         if action == "set":
             if not config.webhook_url.startswith("https://"):
