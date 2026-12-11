@@ -198,30 +198,35 @@ def _is_valid_product_name(name: str) -> bool:
 
 
 def extract_receipt_date(text: str) -> date | None:
-    """Busca la primera fecha válida (DD/MM/AAAA, AAAA-MM-DD o DD/MM/AA) en el ticket."""
-    candidates: list[tuple[int, date]] = []
+    """Busca la primera fecha válida (prioriza 4 dígitos; cae a DD/MM/AA como respaldo)."""
+    four_digit: list[tuple[int, date]] = []
     for match in _DATE_DMY_RE.finditer(text):
         day, month, year = map(int, match.groups())
         try:
-            candidates.append((match.start(), date(year, month, day)))
+            four_digit.append((match.start(), date(year, month, day)))
         except ValueError:
             continue
     for match in _DATE_YMD_RE.finditer(text):
         year, month, day = map(int, match.groups())
         try:
-            candidates.append((match.start(), date(year, month, day)))
+            four_digit.append((match.start(), date(year, month, day)))
         except ValueError:
             continue
+    if four_digit:
+        four_digit.sort(key=lambda item: item[0])
+        return four_digit[0][1]
+
+    two_digit: list[tuple[int, date]] = []
     for match in _DATE_DMY2_RE.finditer(text):
         day, month, short_year = map(int, match.groups())
         try:
-            candidates.append((match.start(), date(2000 + short_year, month, day)))
+            two_digit.append((match.start(), date(2000 + short_year, month, day)))
         except ValueError:
             continue
-    if not candidates:
+    if not two_digit:
         return None
-    candidates.sort(key=lambda item: item[0])
-    return candidates[0][1]
+    two_digit.sort(key=lambda item: item[0])
+    return two_digit[0][1]
 
 
 def _extract_trailing_price(line: str) -> tuple[str, Decimal | None, bool] | None:
@@ -302,6 +307,7 @@ def parse_receipt_text(text: str) -> ParsedReceipt:
             if qty is not None and unit_price is not None and total_ok:
                 expected_total = qty * unit_price
                 next_is_product, next_price = _peek_next_product_line(lines, idx + 1)
+                next_next_is_qp = idx + 2 < len(lines) and bool(_QTY_PRICE_LINE_RE.match(lines[idx + 2]))
                 if pending_candidate is not None:
                     cand_name, cand_price = pending_candidate
                     if cand_price is not None:
@@ -310,7 +316,7 @@ def parse_receipt_text(text: str) -> ParsedReceipt:
                             items.append(ReceiptItem(product=cand_name, quantity=qty, unit_price=unit_price))
                         elif (
                             (next_price is not None and _amounts_match(expected_total, next_price))
-                            or (next_is_product and next_price is None)
+                            or (next_is_product and next_price is None and not next_next_is_qp)
                         ):
                             flush_pending_candidate()
                             pending_qty_price = (qty, unit_price)
@@ -326,7 +332,7 @@ def parse_receipt_text(text: str) -> ParsedReceipt:
                         items.append(ReceiptItem(product=cand_name, quantity=qty, unit_price=unit_price))
                 else:
                     pending_qty_price = (qty, unit_price)
-                continue
+            continue
 
         # 2. Línea combinada "PRODUCTO CANT x PRECIO [TOTAL]"
         prod_qp = _PRODUCT_THEN_QTY_PRICE_RE.match(line)

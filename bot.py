@@ -602,6 +602,18 @@ def _get_pending_entries(chat_id: int | None) -> list[tuple[str, str | None]]:
     return list(raw)
 
 
+def _matches_pending_entry(
+    entry_text: str,
+    entry_key: str | None,
+    *,
+    draft_text: str,
+    draft_key: str | None,
+) -> bool:
+    if draft_key is not None and entry_key is not None:
+        return entry_key == draft_key
+    return entry_text == draft_text
+
+
 def _remove_pending_entry(chat_id: int | None, *, draft_text: str, draft_key: str | None) -> None:
     if chat_id is None or chat_id not in _pending_receipts:
         return
@@ -609,7 +621,7 @@ def _remove_pending_entry(chat_id: int | None, *, draft_text: str, draft_key: st
     remaining = [
         (text, key)
         for text, key in entries
-        if not ((draft_key is not None and key == draft_key) or text == draft_text)
+        if not _matches_pending_entry(text, key, draft_text=draft_text, draft_key=draft_key)
     ]
     if remaining:
         _pending_receipts[chat_id] = remaining
@@ -774,8 +786,20 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _handle_show(update, context, show_query)
         return
     pasted_draft = extract_receipt_draft_info(message.text)
-    raw_movements_text = pasted_draft[0] if pasted_draft is not None else message.text
-    await _save_movements_text(update, context, raw_movements_text)
+    if pasted_draft is not None:
+        pasted_text, pasted_id = pasted_draft
+        if pasted_id and chat_id is not None:
+            saved = await _save_movements_text(update, context, pasted_text, clear_pending=False)
+            if saved:
+                _remove_pending_entry(
+                    chat_id,
+                    draft_text=pasted_text,
+                    draft_key=f"{chat_id}:draft:{pasted_id}",
+                )
+            return
+        await _save_movements_text(update, context, pasted_text)
+        return
+    await _save_movements_text(update, context, message.text)
 
 
 async def unsupported(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

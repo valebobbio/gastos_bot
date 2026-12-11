@@ -192,12 +192,43 @@ class OcrTests(unittest.TestCase):
             ],
         )
 
-    def test_extract_receipt_date_prefers_first_position_and_supports_two_digit_year(self):
+    def test_extract_receipt_date_prefers_four_digit_year_over_two_digit_noise(self):
         self.assertEqual(
             extract_receipt_date("Fecha: 2026-11-05\nVencimiento CAE: 31/12/2027"),
             date(2026, 11, 5),
         )
+        self.assertEqual(extract_receipt_date("TEL 24-01-24\nFECHA: 10/12/2026"), date(2026, 12, 10))
+        self.assertEqual(extract_receipt_date("SUC 01-02-03\nFECHA: 10/12/2026"), date(2026, 12, 10))
         self.assertEqual(extract_receipt_date("Ticket 10/12/26 14:30"), date(2026, 12, 10))
+
+    def test_qty_price_line_with_mismatched_total_does_not_become_product(self):
+        text = """
+        10/12/2026
+        2 UN x 100.00 999.00
+        YERBA CAMPOCLARO 150.00
+        1.000 UN x 150.00
+        TOTAL $ 150.00
+        """
+        parsed = parse_receipt_text(text)
+        self.assertEqual(parsed.items, [ReceiptItem("yerba campoclaro", Decimal(1), Decimal(150))])
+
+    def test_disco_format_stays_aligned_when_ocr_misreads_price_before_priceless_item(self):
+        text = """
+        10/12/2026
+        BIZCOCHOS KG 14.81
+        0.066 KG x 679.00
+        LECHE CONAPROLE 1L
+        2.000 UN x 48.50
+        TOTAL $ 141.81
+        """
+        parsed = parse_receipt_text(text)
+        self.assertEqual(
+            parsed.items,
+            [
+                ReceiptItem("bizcochos kg", Decimal("0.066"), Decimal(679)),
+                ReceiptItem("leche conaprole 1l", Decimal(2), Decimal("48.5")),
+            ],
+        )
 
     def test_preprocess_receipt_image_bounds_dimensions_and_handles_rgba(self):
         # Imagen angosta y muy alta: no debe explotar en RAM.

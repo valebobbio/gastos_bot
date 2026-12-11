@@ -596,6 +596,38 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         reply = msg.reply_text.call_args.args[0]
         self.assertIn("pan flauta | Otros | 1 | 85 | Itaú | 10/12/2026", reply)
 
+    async def test_cancel_old_draft_with_same_text_keeps_newer_pending_draft(self):
+        same_text = "pan flauta | Comida | 1 | 85 | Itaú | 10/12/2026"
+        bot._pending_receipts[123] = [(same_text, "123:draft:99")]
+        old_reply = f"Ticket detectado (borrador): #50\n{same_text}\n\nRespondé ok."
+        update, context, _ = self.setup_context("cancelar", reply_text=old_reply)
+        await register(update, context)
+        self.assertEqual(bot._pending_receipts.get(123), [(same_text, "123:draft:99")])
+
+    async def test_pasted_first_chunk_of_split_draft_keeps_second_chunk_pending(self):
+        part1 = "pan flauta | Comida | 1 | 85 | Itaú | 10/12/2026"
+        part2 = "leche | Comida | 2 | 50 | Itaú | 10/12/2026"
+        bot._pending_receipts[123] = [
+            (part1, "123:draft:90-p1"),
+            (part2, "123:draft:90-p2"),
+        ]
+        pasted_part1 = (
+            "Ticket detectado (borrador): #90 (1/2)\n"
+            "pan flauta | Gustito | 1 | 85 | Itaú | 10/12/2026\n\n"
+            'Respondé "ok" (o "si") para guardar.'
+        )
+        update, context, store = self.setup_context(pasted_part1)
+        await register(update, context)
+        store.save.assert_called_once()
+        # Solo se eliminó la parte 1; la parte 2 sigue pendiente.
+        self.assertEqual(bot._pending_receipts.get(123), [(part2, "123:draft:90-p2")])
+
+        ok_update, ok_context, ok_store = self.setup_context("ok")
+        await register(ok_update, ok_context)
+        ok_store.save.assert_called_once()
+        self.assertEqual(ok_store.save.call_args.args[1], "123:draft:90-p2")
+        self.assertNotIn(123, bot._pending_receipts)
+
 
 if __name__ == "__main__":
     unittest.main()
