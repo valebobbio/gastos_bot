@@ -117,7 +117,16 @@ También se aceptan `/gasto | ...`, `/ingreso | ...`, `/deuda | ...` y `egreso |
 - Las fórmulas precargadas en filas vacías de la plantilla no hacen que se salten esas filas. El bot agrega después del último movimiento real.
 - Usá los mismos nombres de cuentas en Egresos, Ingresos y Resumen para que coincidan los totales.
 
-Comandos: `/start`, `/ayuda`, `/help` y `/id`. Solo se registran movimientos en chats privados de usuarios autorizados.
+Comandos: `/start`, `/ayuda`, `/help`, `/cuentas`, `/tipos`, `/resumen`, `/ajuste`, `/mostrar` y `/id`. Solo se registran movimientos en chats privados de usuarios autorizados.
+
+### Tickets por foto (OCR local)
+
+Podés enviar la foto de un ticket de compra (como foto normal o como archivo de imagen) para extraer automáticamente los productos, cantidades, precios unitarios y fecha:
+
+- **Cuenta (`Origen`):** si dejás el comentario vacío usa `Itaú` por defecto; si agregás un comentario a la foto (ej. `mp` o `cred`), se resuelve contra tu lista de `/cuentas`.
+- **`Tipo` automático:** busca cada producto en el historial de `Egresos` para sugerir el tipo más probable; si no encuentra coincidencia, asigna `Otros` (o `Otro` según tu lista desplegable).
+- **Confirmación:** el bot responde con un borrador en formato estándar; respondé `ok` / `si` para guardarlo, `cancelar` para descartarlo, o copiá y enviá las líneas corregidas.
+- **Requisito del sistema:** requiere el binario `tesseract` instalado (en Ubuntu/Debian: `sudo apt install tesseract-ocr tesseract-ocr-spa`; en PythonAnywhere ya suele venir preinstalado en `/usr/bin/tesseract`). Opcionalmente podés fijar `TESSERACT_CMD` y `OCR_LANG` en `.env`.
 
 ## Pruebas y verificación antes de un PR
 

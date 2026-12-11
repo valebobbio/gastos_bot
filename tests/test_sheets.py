@@ -22,6 +22,7 @@ from sheets import (
     SheetsStore,
     cell_data,
     extract_balances,
+    infer_expense_type,
     next_data_row,
     resolve_billing_month,
     resolve_origin,
@@ -670,6 +671,55 @@ class SheetTests(unittest.TestCase):
         self.assertEqual(len(expense_updates[0]["rows"][0]["values"]), 3)
         self.assertEqual(expense_updates[1]["start"], {"sheetId": 1, "rowIndex": 1, "columnIndex": 4})
         self.assertEqual(len(expense_updates[1]["rows"][0]["values"]), 3)
+
+    def test_infer_expense_type_uses_history_and_falls_back_to_otro(self):
+        history = [
+            ("bizcochos", "Gustito"),
+            ("bizcochos", "Gustito"),
+            ("bizcochos", "Comida"),
+            ("yerba canarias", "Comida"),
+            ("yerba", "Comida"),
+            ("cebolla", "Comida"),
+            ("Ajuste", "Otros"),
+        ]
+        allowed = ["Comida", "Gustito", "Transporte", "Otros"]
+        self.assertEqual(infer_expense_type("bizcochos kg", history, allowed_types=allowed), "Gustito")
+        self.assertEqual(infer_expense_type("yerba campoclaro", history, allowed_types=allowed), "Comida")
+        self.assertEqual(infer_expense_type("cebollas", history, allowed_types=allowed), "Comida")
+        self.assertEqual(infer_expense_type("shampoo pantene", history, allowed_types=allowed), "Otros")
+        # Si la lista desplegable usa "Otro" en singular, respeta ese nombre exacto.
+        self.assertEqual(
+            infer_expense_type("shampoo pantene", history, allowed_types=["Comida", "Otro"]),
+            "Otro",
+        )
+
+    def test_store_infer_expense_types_caches_history_and_invalidates_on_save(self):
+        store = self.make_store()
+        store.book.values_batch_get.side_effect = None
+        store.book.values_batch_get.return_value = {
+            "valueRanges": [{"values": [["yerba", "Comida"], ["bizcochos", "Gustito"]]}],
+        }
+        store.book.fetch_sheet_metadata.return_value = {
+            "sheets": [{"data": [{"rowData": [{"values": [{
+                "dataValidation": {
+                    "condition": {
+                        "type": "ONE_OF_LIST",
+                        "values": [{"userEnteredValue": v} for v in ("Comida", "Gustito", "Otros")],
+                    }
+                }
+            }]}]}]}],
+        }
+        self.assertEqual(
+            store.infer_expense_types(["yerba campoclaro", "bizcochos kg", "desconocido"]),
+            ["Comida", "Gustito", "Otros"],
+        )
+        self.assertEqual(store.infer_expense_types(["yerba"]), ["Comida"])
+        # Solo leyó Egresos!A2:B una vez gracias al caché TTL.
+        history_calls = [
+            call for call in store.book.values_batch_get.call_args_list
+            if call.args[0] == ["'Egresos'!A2:B"]
+        ]
+        self.assertEqual(len(history_calls), 1)
 
 
 if __name__ == "__main__":

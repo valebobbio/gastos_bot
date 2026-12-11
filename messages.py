@@ -46,6 +46,9 @@ También podés usar /gasto, /ingreso o /deuda al inicio de una línea.
 /mostrar: últimas N filas de una hoja (ej: mostrar - 5, mostrar ingresos 5); respondé ese mensaje con "<fila>- ..." para editar o "<fila>- -q" para vaciar la fila
 /id: tu ID para autorizarlo en .env
 
+Tickets por foto (OCR local):
+Enviá una foto de un ticket (opcionalmente con la cuenta en el comentario, ej. "mp"). El bot arma un borrador infiriendo cada Tipo desde tu historial de Egresos; respondé "ok" para guardar, "cancelar" para descartar o enviá el borrador corregido.
+
 Si una línea tiene errores, no se guarda ninguna.
 Registrar una deuda no genera un gasto automáticamente.
 """
@@ -62,6 +65,7 @@ SHOW_FORMATS = {
 }
 DEFAULT_ACCOUNT = "Itaú"
 DEFAULT_SHOW_COUNT = 5
+RECEIPT_DRAFT_HEADER = "Ticket detectado (borrador):"
 
 
 class InputError(ValueError):
@@ -212,6 +216,20 @@ def extract_show_sheet(reply_text: str) -> str | None:
         if first_line.startswith(f"{sheet} (fila- "):
             return sheet
     return None
+
+
+def extract_receipt_draft(reply_text: str) -> str | None:
+    """Extrae las líneas de borrador desde una respuesta de OCR de ticket."""
+    lines = reply_text.splitlines()
+    if not lines or lines[0].strip() != RECEIPT_DRAFT_HEADER:
+        return None
+    draft_lines: list[str] = []
+    for line in lines[1:]:
+        stripped = line.strip()
+        if not stripped:
+            break
+        draft_lines.append(stripped)
+    return "\n".join(draft_lines) if draft_lines else None
 
 
 def parse_row_edit_line(line: str, sheet: str, today: date) -> RowEdit:

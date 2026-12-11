@@ -14,11 +14,12 @@ from bot import (
     RetryingHTTPXRequest,
     _split_chunks,
     accounts_command,
+    handle_receipt_photo,
     identity,
     register,
     types_command,
 )
-from messages import InputError, Movement, format_show_header
+from messages import RECEIPT_DRAFT_HEADER, InputError, Movement, format_show_header
 from sheets import SummaryRow
 
 
@@ -315,6 +316,86 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         ):
             await req.do_request("https://api.telegram.org/botX/getMe", "POST")
         self.assertEqual(mocked.await_count, 3)
+
+    async def test_receipt_photo_creates_draft_and_confirms_or_cancels(self):
+        bot._pending_receipts.clear()
+        photo_msg = SimpleNamespace(
+            text=None,
+            caption="mp",
+            photo=[SimpleNamespace(file_id="small"), SimpleNamespace(file_id="large_id")],
+            document=None,
+            message_id=70,
+            reply_text=AsyncMock(),
+            reply_to_message=None,
+        )
+        update = SimpleNamespace(
+            effective_message=photo_msg,
+            effective_chat=SimpleNamespace(id=123, type="private"),
+            effective_user=SimpleNamespace(id=123),
+        )
+        store = Mock()
+        store.resolve_account.return_value = "MercadoPago"
+        store.infer_expense_types.return_value = ["Gustito", "Comida"]
+        store.save.return_value = True
+        store.expense_balances.return_value = [("Diciembre", "MercadoPago", "$ 1.000,00")]
+        config = SimpleNamespace(
+            allowed_users=frozenset({123}),
+            timezone=ZoneInfo("UTC"),
+            spreadsheet_name="2026",
+            telegram_token="123:fake",
+        )
+        context = SimpleNamespace(
+            bot=None,
+            application=SimpleNamespace(bot_data={
+                "config": config, "store": store, "write_lock": asyncio.Lock(),
+            }),
+        )
+        ocr_sample = (
+            "10/12/2026\n"
+            "BIZCOCHOS KG 44.81\n"
+            "0.066 KG x 679.00\n"
+            "YERBA CAMPOCLARO 150.00\n"
+            "1.000 UN x 150.00\n"
+            "TOTAL $ 194.81\n"
+        )
+        with (
+            patch.object(bot, "_download_telegram_file", new=AsyncMock(return_value=b"fake-jpg")),
+            patch.object(bot, "extract_text_from_image", return_value=ocr_sample),
+        ):
+            await handle_receipt_photo(update, context)
+
+        draft_reply = photo_msg.reply_text.call_args.args[0]
+        self.assertTrue(draft_reply.startswith(RECEIPT_DRAFT_HEADER))
+        self.assertIn("bizcochos kg | Gustito | 0,066 | 679 | MercadoPago | 10/12/2026", draft_reply)
+        self.assertIn("yerba campoclaro | Comida | 1 | 150 | MercadoPago | 10/12/2026", draft_reply)
+        store.save.assert_not_called()
+
+        # Confirmar con "ok" guarda los movimientos del borrador.
+        confirm_update, confirm_context, _ = self.setup_context("ok")
+        confirm_context.application.bot_data["store"] = store
+        await register(confirm_update, confirm_context)
+        store.save.assert_called_once()
+        movements = store.save.call_args.args[0]
+        self.assertEqual(len(movements), 2)
+        self.assertEqual(movements[0].values[0], "bizcochos kg")
+        self.assertEqual(movements[0].values[3], Decimal("0.066"))
+        self.assertEqual(movements[0].values[4], Decimal(679))
+        self.assertNotIn(123, bot._pending_receipts)
+
+        # También permite confirmar respondiendo al borrador incluso tras un reinicio.
+        store.save.reset_mock()
+        reply_ok_update, reply_ok_context, _ = self.setup_context("si", reply_text=draft_reply)
+        reply_ok_context.application.bot_data["store"] = store
+        await register(reply_ok_update, reply_ok_context)
+        store.save.assert_called_once()
+
+        # Cancelar descarta el borrador pendiente.
+        bot._pending_receipts[123] = "pan | Comida | 1 | 100 | Itaú"
+        cancel_update, cancel_context, cancel_store = self.setup_context("cancelar")
+        await register(cancel_update, cancel_context)
+        cancel_store.save.assert_not_called()
+        self.assertNotIn(123, bot._pending_receipts)
+        self.assertIn("descartado", cancel_update.effective_message.reply_text.call_args.args[0])
 
 
 if __name__ == "__main__":

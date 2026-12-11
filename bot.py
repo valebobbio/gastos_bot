@@ -5,10 +5,10 @@ import logging
 import re
 from collections import Counter
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import date, datetime
 from types import SimpleNamespace
 
-from telegram import Update
+from telegram import Bot, Update
 from telegram.error import NetworkError
 from telegram.ext import (
     Application,
@@ -23,10 +23,12 @@ from config import Config
 from messages import (
     DEFAULT_ACCOUNT,
     HELP_TEXT,
+    RECEIPT_DRAFT_HEADER,
     AdjustmentQuery,
     InputError,
     ShowQuery,
     SummaryQuery,
+    extract_receipt_draft,
     extract_show_sheet,
     format_show_header,
     parse_adjustment_query,
@@ -34,6 +36,13 @@ from messages import (
     parse_row_edits,
     parse_show_query,
     parse_summary_query,
+)
+from ocr import (
+    OcrError,
+    ParsedReceipt,
+    extract_text_from_image,
+    format_receipt_number,
+    parse_receipt_text,
 )
 from sheets import (
     ACCOUNT_COLUMNS,
@@ -46,7 +55,11 @@ from sheets import (
 logger = logging.getLogger(__name__)
 ROW_EDIT_PREFIX = re.compile(r"^\d+\s*-")
 TELEGRAM_RETRY_DELAYS = (0.5, 1.0, 2.0)
+MAX_RECEIPT_IMAGE_BYTES = 15 * 1024 * 1024
+CONFIRM_WORDS = frozenset({"ok", "si", "sí", "confirmar", "guardar"})
+CANCEL_WORDS = frozenset({"no", "cancelar", "descartar"})
 _last_shown_sheet: dict[int, str] = {}
+_pending_receipts: dict[int, str] = {}
 _inline_replies: ContextVar[list[str] | None] = ContextVar("_inline_replies", default=None)
 
 
@@ -387,19 +400,191 @@ async def _handle_row_edits(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     await send_text(update, reply)
 
 
+async def _download_telegram_file(file_id: str, config: Config, bot=None) -> bytes:
+    """Descarga los bytes de un archivo de Telegram (polling o webhook)."""
+    if bot is not None:
+        tg_file = await bot.get_file(file_id)
+        return bytes(await tg_file.download_as_bytearray())
+    request = RetryingHTTPXRequest(connection_pool_size=4, connect_timeout=10.0, read_timeout=20.0)
+    async with Bot(token=config.telegram_token, request=request) as tmp_bot:
+        tg_file = await tmp_bot.get_file(file_id)
+        return bytes(await tg_file.download_as_bytearray())
+
+
+def _format_receipt_draft(
+    parsed: ParsedReceipt,
+    categories: list[str],
+    account: str,
+    fallback_date: date,
+) -> tuple[str, str]:
+    when = parsed.receipt_date or fallback_date
+    when_str = when.strftime("%d/%m/%Y")
+    lines = [
+        (
+            f"{item.product} | {category} | {format_receipt_number(item.quantity)} | "
+            f"{format_receipt_number(item.unit_price, is_price=True)} | {account} | {when_str}"
+        )
+        for item, category in zip(parsed.items, categories)
+    ]
+    draft_text = "\n".join(lines)
+    footer = (
+        'Respondé "ok" (o "si") para guardar, "cancelar" para descartar, '
+        "o enviá el borrador corregido directamente."
+    )
+    return draft_text, f"{RECEIPT_DRAFT_HEADER}\n{draft_text}\n\n{footer}"
+
+
+def _extract_image_file_id(message) -> tuple[str | None, str | None]:
+    """Devuelve (file_id, error_msg) si el mensaje trae una foto o imagen adjunta."""
+    photos = getattr(message, "photo", None)
+    if photos:
+        return photos[-1].file_id, None
+    document = getattr(message, "document", None)
+    if document and (getattr(document, "mime_type", None) or "").startswith("image/"):
+        file_size = getattr(document, "file_size", None) or 0
+        if file_size > MAX_RECEIPT_IMAGE_BYTES:
+            return None, "La imagen es demasiado grande (máximo 15 MB). Enviala como foto normal."
+        return document.file_id, None
+    return None, None
+
+
+async def handle_receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await authorized(update, context):
+        return
+    message = update.effective_message
+    if not message:
+        return
+    file_id, size_error = _extract_image_file_id(message)
+    if size_error:
+        await send_text(update, size_error)
+        return
+    if not file_id:
+        await unsupported(update, context)
+        return
+
+    config = context.application.bot_data["config"]
+    store = context.application.bot_data["store"]
+    caption = (getattr(message, "caption", None) or "").strip()
+    if caption:
+        try:
+            account = await asyncio.to_thread(store.resolve_account, caption)
+        except InputError as exc:
+            await send_text(update, str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Error al resolver cuenta para ticket (%s)", type(exc).__name__)
+            await send_text(update, "No pude validar la cuenta indicada en el comentario.")
+            return
+    else:
+        account = DEFAULT_ACCOUNT
+
+    try:
+        image_bytes = await _download_telegram_file(file_id, config, getattr(context, "bot", None))
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Error al descargar foto desde Telegram (%s)", type(exc).__name__)
+        await send_text(update, "No pude descargar la foto desde Telegram. Probá reenviarla en unos segundos.")
+        return
+
+    try:
+        raw_text = await asyncio.to_thread(extract_text_from_image, image_bytes)
+    except OcrError as exc:
+        await send_text(update, str(exc))
+        return
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Error inesperado en OCR (%s)", type(exc).__name__)
+        await send_text(update, "No pude procesar la imagen del ticket.")
+        return
+
+    parsed = parse_receipt_text(raw_text)
+    if not parsed.items:
+        await send_text(
+            update,
+            "No pude detectar productos en el ticket. Probá con una foto más nítida, derecha y con buena luz.",
+        )
+        return
+
+    try:
+        categories = await asyncio.to_thread(
+            store.infer_expense_types,
+            [item.product for item in parsed.items],
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("No se pudo leer historial de Egresos para inferir tipos (%s)", type(exc).__name__)
+        categories = ["Otros"] * len(parsed.items)
+
+    today = datetime.now(config.timezone).date()
+    draft_text, reply = _format_receipt_draft(parsed, categories, account, today)
+    if update.effective_chat is not None:
+        _pending_receipts[update.effective_chat.id] = draft_text
+    await send_text(update, reply)
+
+
+async def _save_movements_text(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_text: str) -> bool:
+    config = context.application.bot_data["config"]
+    message = update.effective_message
+    try:
+        movements = parse_message(raw_text, datetime.now(config.timezone).date())
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return False
+    store = context.application.bot_data["store"]
+    key = f"{update.effective_chat.id}:{message.message_id}"
+    original_types = [movement.values[1] for movement in movements if movement.sheet == "Egresos"]
+    original_accounts = [
+        movement.values[ACCOUNT_COLUMNS[movement.sheet]]
+        for movement in movements
+        if movement.sheet in ACCOUNT_COLUMNS
+    ]
+    try:
+        async with context.application.bot_data["write_lock"]:
+            saved = await asyncio.to_thread(store.save, movements, key)
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return False
+    except Exception as exc:  # noqa: BLE001
+        # No registrar el mensaje financiero, tokens ni respuestas de Google.
+        logger.error("Error al guardar en Sheets (%s)", type(exc).__name__)
+        await send_text(update,
+            "No pude confirmar el guardado en Google Sheets. Revisá el documento antes de reenviar: "
+            "si hubo un corte de conexión, el mensaje podría haberse guardado."
+        )
+        return False
+    if not saved:
+        await send_text(update, "Este mensaje ya estaba guardado; no se duplicó.")
+        return True
+    if update.effective_chat is not None:
+        _pending_receipts.pop(update.effective_chat.id, None)
+    counts = Counter(movement.sheet for movement in movements)
+    details = ", ".join(f"{sheet}: {count}" for sheet, count in counts.items())
+    resolved_types = [movement.values[1] for movement in movements if movement.sheet == "Egresos"]
+    resolved_accounts = [
+        movement.values[ACCOUNT_COLUMNS[movement.sheet]]
+        for movement in movements
+        if movement.sheet in ACCOUNT_COLUMNS
+    ]
+    reply = f"Guardados {len(movements)} movimientos en {config.spreadsheet_name}.\n{details}"
+    reply += _format_resolved_changes(original_types, resolved_types, original_accounts, resolved_accounts)
+    reply = await _append_expense_balances(reply, store, movements)
+    await send_text(update, reply)
+    return True
+
+
 async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await authorized(update, context):
         return
     message = update.effective_message
     if not message or not message.text:
         return
+    chat_id = update.effective_chat.id if update.effective_chat is not None else None
+    reply_to = getattr(message, "reply_to_message", None)
+    reply_text = getattr(reply_to, "text", None) if reply_to else None
+
     non_empty_lines = [line.strip() for line in message.text.splitlines() if line.strip()]
     is_row_edit = bool(non_empty_lines) and all(ROW_EDIT_PREFIX.match(line) for line in non_empty_lines)
     if is_row_edit:
-        reply_to = getattr(message, "reply_to_message", None)
-        reply_sheet = extract_show_sheet(reply_to.text) if reply_to and getattr(reply_to, "text", None) else None
-        if reply_sheet is None and update.effective_chat is not None:
-            reply_sheet = _last_shown_sheet.get(update.effective_chat.id)
+        reply_sheet = extract_show_sheet(reply_text) if reply_text else None
+        if reply_sheet is None and chat_id is not None:
+            reply_sheet = _last_shown_sheet.get(chat_id)
         if reply_sheet is None:
             await send_text(
                 update,
@@ -409,6 +594,22 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         await _handle_row_edits(update, context, reply_sheet)
         return
+
+    normalized_cmd = message.text.strip().lower()
+    reply_draft = extract_receipt_draft(reply_text) if reply_text else None
+    if normalized_cmd in CONFIRM_WORDS:
+        pending = reply_draft or (_pending_receipts.get(chat_id) if chat_id is not None else None)
+        if pending is not None:
+            await _save_movements_text(update, context, pending)
+            return
+    if normalized_cmd in CANCEL_WORDS:
+        has_pending = reply_draft is not None or (chat_id is not None and chat_id in _pending_receipts)
+        if has_pending:
+            if chat_id is not None:
+                _pending_receipts.pop(chat_id, None)
+            await send_text(update, "Borrador de ticket descartado.")
+            return
+
     try:
         summary_query = parse_summary_query(message.text)
         adjustment_query = None if summary_query is not None else parse_adjustment_query(message.text)
@@ -425,54 +626,12 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if show_query is not None:
         await _handle_show(update, context, show_query)
         return
-    config = context.application.bot_data["config"]
-    try:
-        movements = parse_message(message.text, datetime.now(config.timezone).date())
-    except InputError as exc:
-        await send_text(update, str(exc))
-        return
-    store = context.application.bot_data["store"]
-    key = f"{update.effective_chat.id}:{message.message_id}"
-    original_types = [movement.values[1] for movement in movements if movement.sheet == "Egresos"]
-    original_accounts = [
-        movement.values[ACCOUNT_COLUMNS[movement.sheet]]
-        for movement in movements
-        if movement.sheet in ACCOUNT_COLUMNS
-    ]
-    try:
-        async with context.application.bot_data["write_lock"]:
-            saved = await asyncio.to_thread(store.save, movements, key)
-    except InputError as exc:
-        await send_text(update, str(exc))
-        return
-    except Exception as exc:  # noqa: BLE001
-        # No registrar el mensaje financiero, tokens ni respuestas de Google.
-        logger.error("Error al guardar en Sheets (%s)", type(exc).__name__)
-        await send_text(update,
-            "No pude confirmar el guardado en Google Sheets. Revisá el documento antes de reenviar: "
-            "si hubo un corte de conexión, el mensaje podría haberse guardado."
-        )
-        return
-    if not saved:
-        await send_text(update, "Este mensaje ya estaba guardado; no se duplicó.")
-        return
-    counts = Counter(movement.sheet for movement in movements)
-    details = ", ".join(f"{sheet}: {count}" for sheet, count in counts.items())
-    resolved_types = [movement.values[1] for movement in movements if movement.sheet == "Egresos"]
-    resolved_accounts = [
-        movement.values[ACCOUNT_COLUMNS[movement.sheet]]
-        for movement in movements
-        if movement.sheet in ACCOUNT_COLUMNS
-    ]
-    reply = f"Guardados {len(movements)} movimientos en {config.spreadsheet_name}.\n{details}"
-    reply += _format_resolved_changes(original_types, resolved_types, original_accounts, resolved_accounts)
-    reply = await _append_expense_balances(reply, store, movements)
-    await send_text(update, reply)
+    await _save_movements_text(update, context, message.text)
 
 
 async def unsupported(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await authorized(update, context):
-        await send_text(update, "Enviá los movimientos como texto. Consultá /ayuda para ver el formato.")
+        await send_text(update, "Enviá los movimientos como texto o una foto de ticket. Consultá /ayuda para ver el formato.")
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -493,7 +652,10 @@ async def dispatch_webhook_update(update: Update, config: Config, store: SheetsS
     token = _inline_replies.set(captured)
     try:
         text = message.text
-        if not text:
+        file_id, size_error = _extract_image_file_id(message)
+        if file_id or size_error:
+            await handle_receipt_photo(update, context)
+        elif not text:
             await unsupported(update, context)
         elif text.startswith("/"):
             head = re.split(r"[\s|;]", text, maxsplit=1)[0]
@@ -533,6 +695,7 @@ def build_application(config: Config, store: SheetsStore, *, use_updater: bool =
     app.add_handler(CommandHandler("tipos", types_command))
     # Todos los comandos de consulta/edición/registro pasan por el mismo despachador.
     app.add_handler(CommandHandler(["resumen", "ajuste", "mostrar", "gasto", "egreso", "ingreso", "deuda"], register))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_receipt_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, register))
     app.add_handler(MessageHandler(filters.ALL, unsupported))
     app.add_error_handler(on_error)

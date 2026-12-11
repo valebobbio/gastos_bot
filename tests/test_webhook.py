@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
 
+import bot
 import webhook
 
 
@@ -164,6 +165,40 @@ class WebhookTests(unittest.TestCase):
              patch.object(webhook, "_send_extra_chunks", new=AsyncMock(return_value=True)):
             result2 = webhook.process_payload(config, store, payload)
         self.assertEqual(result2["text"], "parte 2")
+
+    def test_webhook_routes_photo_message_to_ocr_and_replies_inline(self):
+        config, store = self.make_runtime(secret="ok_secret")
+        store.infer_expense_types.return_value = ["Comida"]
+        payload = {
+            "update_id": 4,
+            "message": {
+                "message_id": 45,
+                "date": 1700000000,
+                "chat": {"id": 123, "type": "private"},
+                "from": {"id": 123, "is_bot": False, "first_name": "Valen"},
+                "photo": [
+                    {"file_id": "p1", "file_unique_id": "u1", "width": 100, "height": 100},
+                    {"file_id": "p2", "file_unique_id": "u2", "width": 800, "height": 1200},
+                ],
+            },
+        }
+        ocr_text = "10/12/2026\nYERBA CAMPOCLARO 150.00\n1.000 UN x 150.00\nTOTAL $ 150.00"
+        with (
+            patch.object(webhook, "get_runtime", return_value=(config, store)),
+            patch.object(bot, "_download_telegram_file", new=AsyncMock(return_value=b"img")),
+            patch.object(bot, "extract_text_from_image", return_value=ocr_text),
+        ):
+            status, body, _ = call_wsgi(
+                "POST",
+                "/webhook",
+                body=json.dumps(payload).encode("utf-8"),
+                headers={"HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN": "ok_secret"},
+            )
+        self.assertEqual(status, "200 OK")
+        data = json.loads(body)
+        self.assertEqual(data["method"], "sendMessage")
+        self.assertIn("Ticket detectado (borrador):", data["text"])
+        self.assertIn("yerba campoclaro | Comida | 1 | 150 | Itaú | 10/12/2026", data["text"])
 
 
 if __name__ == "__main__":

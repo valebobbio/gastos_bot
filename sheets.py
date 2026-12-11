@@ -1,8 +1,10 @@
 """Persistencia atómica en las hojas de la plantilla de gastos."""
 
+import math
 import re
 import time
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
@@ -33,6 +35,12 @@ LOG_MAX_ROWS = 200
 LOG_TRIM_KEEP = 100
 DROPDOWN_CACHE_TTL = 300.0
 CALENDAR_CACHE_TTL = 1800.0
+PRODUCT_HISTORY_CACHE_TTL = 600.0
+_PRODUCT_STOP_TOKENS = frozenset({
+    "kg", "kgs", "kilo", "g", "gr", "grs", "un", "uni", "unid", "u", "ud",
+    "lt", "lts", "l", "ml", "cc", "paq", "pza", "cj", "x",
+    "de", "la", "el", "los", "las", "del", "al", "con", "sin", "por", "en", "a", "y",
+})
 SUMMARY_SHEET = "Resumen"
 CALENDAR_SHEET = "Calendario_pagos"
 DROPDOWN_COLUMNS = {
@@ -69,6 +77,93 @@ def _normalize_text(text: str) -> str:
 def _tokenize(text: str) -> list[str]:
     split_camel = re.sub(r"(?<=[a-zñáéíóúü])(?=[A-ZÑÁÉÍÓÚÜ])", " ", text)
     return re.findall(r"[a-z0-9]+", _normalize_text(split_camel))
+
+
+def _product_tokens(text: str) -> list[str]:
+    return [
+        token for token in _tokenize(text)
+        if len(token) >= 2 and not token.isdigit() and token not in _PRODUCT_STOP_TOKENS
+    ]
+
+
+def _token_similarity(first: str, second: str) -> float:
+    if first == second:
+        return 1.0
+    if len(first) >= 4 and len(second) >= 4:
+        if first.startswith(second) or second.startswith(first):
+            return 0.9
+        ratio = SequenceMatcher(None, first, second).ratio()
+        if ratio >= 0.78:
+            return ratio * 0.85
+    return 0.0
+
+
+def _default_other_type(allowed_types: list[str] | None, fallback: str = "Otros") -> str:
+    if allowed_types:
+        for opt in allowed_types:
+            if _normalize_text(opt) in ("otro", "otros"):
+                return opt
+    return fallback
+
+
+def infer_expense_type(
+    product: str,
+    history: list[tuple[str, str]],
+    *,
+    allowed_types: list[str] | None = None,
+    default_type: str = "Otros",
+) -> str:
+    """Infiere el Tipo más probable buscando coincidencias en el historial de Egresos."""
+    fallback = _default_other_type(allowed_types, default_type)
+    q_tokens = _product_tokens(product)
+    if not q_tokens or not history:
+        return fallback
+    q_clean = " ".join(q_tokens)
+    allowed_by_norm = {_normalize_text(opt): opt for opt in allowed_types} if allowed_types else None
+
+    grouped: Counter[tuple[str, tuple[str, ...], str]] = Counter()
+    exact_counts: Counter[str] = Counter()
+    for hist_product, hist_type in history:
+        raw_type = hist_type.strip()
+        if not raw_type:
+            continue
+        if allowed_by_norm is not None:
+            canonical = allowed_by_norm.get(_normalize_text(raw_type))
+            if canonical is None:
+                continue
+        else:
+            canonical = raw_type
+        h_tokens = _product_tokens(hist_product)
+        if not h_tokens:
+            continue
+        h_clean = " ".join(h_tokens)
+        if h_clean == "ajuste":
+            continue
+        if h_clean == q_clean:
+            exact_counts[canonical] += 1
+        grouped[(h_clean, tuple(h_tokens), canonical)] += 1
+
+    if exact_counts:
+        return exact_counts.most_common(1)[0][0]
+
+    scores: dict[str, float] = {}
+    for (h_clean, h_tokens, canonical), count in grouped.items():
+        q_matches = [max(_token_similarity(qt, ht) for ht in h_tokens) for qt in q_tokens]
+        h_matches = [max(_token_similarity(ht, qt) for qt in q_tokens) for ht in h_tokens]
+        best_token = max(q_matches)
+        full_ratio = SequenceMatcher(None, q_clean, h_clean).ratio()
+        if best_token < 0.75 and full_ratio < 0.78:
+            continue
+        q_cov = sum(q_matches) / len(q_tokens)
+        h_cov = sum(h_matches) / len(h_tokens)
+        similarity = max(q_cov, 0.75 * h_cov, full_ratio if full_ratio >= 0.78 else 0.0)
+        if similarity >= 0.5:
+            weight = 1.0 + math.log2(count)
+            scores[canonical] = scores.get(canonical, 0.0) + (similarity * similarity * weight)
+
+    if scores:
+        return max(scores.items(), key=lambda item: item[1])[0]
+    return fallback
 
 
 def resolve_origin(
@@ -639,6 +734,43 @@ class SheetsStore:
     def expense_types(self) -> list[str] | None:
         return self._get_dropdown("Egresos", "B2", force_refresh=True)[0]
 
+    def resolve_account(self, raw: str) -> str:
+        """Resuelve un nombre/abreviación de cuenta contra Egresos!G2 (vacío o '-' -> Itaú)."""
+        cleaned = raw.strip()
+        if not cleaned or cleaned == "-":
+            return DEFAULT_ACCOUNT
+        return self._resolve_field(cleaned, "Egresos", "G2", "Origen", True)
+
+    def expense_product_history(self, *, force_refresh: bool = False) -> list[tuple[str, str]]:
+        """Lee (Producto, Tipo) históricos de Egresos!A2:B con caché TTL."""
+        cached = getattr(self, "_product_history_cache", None)
+        now = time.monotonic()
+        if not force_refresh and cached is not None and now < cached[1]:
+            return cached[0]
+        result = self.book.values_batch_get(
+            [f"{quote_sheet('Egresos')}!A2:B"],
+            params={"valueRenderOption": "FORMATTED_VALUE"},
+        )
+        rows = result["valueRanges"][0].get("values", [])
+        history: list[tuple[str, str]] = []
+        for row in rows:
+            if len(row) < 2:
+                continue
+            product = str(row[0]).strip() if row[0] is not None else ""
+            category = str(row[1]).strip() if row[1] is not None else ""
+            if product and category and _normalize_text(product) != "ajuste":
+                history.append((product, category))
+        self._product_history_cache = (history, now + PRODUCT_HISTORY_CACHE_TTL)
+        return history
+
+    def infer_expense_types(self, products: list[str]) -> list[str]:
+        """Infiere el Tipo más probable para cada producto usando el historial de Egresos."""
+        if not products:
+            return []
+        allowed, _ = self._get_dropdown("Egresos", "B2")
+        history = self.expense_product_history()
+        return [infer_expense_type(product, history, allowed_types=allowed) for product in products]
+
     def last_rows(self, sheet_name: str, count: int) -> list[tuple[int, list[str]]]:
         """Devuelve las últimas `count` filas con valor de `sheet_name` en formato de edición."""
         if sheet_name not in SHOW_FORMATS or sheet_name not in self.sheets:
@@ -713,6 +845,8 @@ class SheetsStore:
         self.book.batch_update({"requests": requests})
         if new_log_row_count is not None:
             row_counts[log_sheet.id] = new_log_row_count
+        if "Egresos" in sheet_names:
+            self._product_history_cache = None
         return True
 
     def _read_calendar_rows(self, *, force_refresh: bool = False) -> list[list]:
@@ -966,4 +1100,6 @@ class SheetsStore:
         # El registro de Telegram se guarda en la misma transacción.
         self.book.batch_update({"requests": requests})
         row_counts.update(pending_row_counts)
+        if "Egresos" in grouped:
+            self._product_history_cache = None
         return True

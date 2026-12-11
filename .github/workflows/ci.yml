@@ -45,7 +45,7 @@ jobs:
         run: ruff check .
 
       - name: Verificar imports principales
-        run: python -c "import bot, webhook, sheets, messages, config"
+        run: python -c "import bot, webhook, sheets, messages, config, ocr"
 
       - name: Correr tests unitarios
         run: python -m unittest discover -s tests -v
