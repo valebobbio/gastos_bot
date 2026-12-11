@@ -695,10 +695,21 @@ class SheetTests(unittest.TestCase):
 
     def test_store_infer_expense_types_caches_history_and_invalidates_on_save(self):
         store = self.make_store()
-        store.book.values_batch_get.side_effect = None
-        store.book.values_batch_get.return_value = {
-            "valueRanges": [{"values": [["yerba", "Comida"], ["bizcochos", "Gustito"]]}],
-        }
+        history_values = [["yerba", "Comida"], ["bizcochos", "Gustito"]]
+
+        def fake_batch_get(ranges, params=None):
+            if ranges == ["'Egresos'!A2:B"]:
+                return {"valueRanges": [{"values": list(history_values)}]}
+            return {
+                "valueRanges": [
+                    {"values": [["Producto", "Tipo", "Fecha", "Cantidad", "Precio unitario", "Precio total", "Origen"]]}
+                    if "Egresos" in r
+                    else {"values": [["Mensaje Telegram", "Movimientos"]]}
+                    for r in ranges
+                ]
+            }
+
+        store.book.values_batch_get.side_effect = fake_batch_get
         store.book.fetch_sheet_metadata.return_value = {
             "sheets": [{"data": [{"rowData": [{"values": [{
                 "dataValidation": {
@@ -714,12 +725,54 @@ class SheetTests(unittest.TestCase):
             ["Comida", "Gustito", "Otros"],
         )
         self.assertEqual(store.infer_expense_types(["yerba"]), ["Comida"])
-        # Solo leyó Egresos!A2:B una vez gracias al caché TTL.
         history_calls = [
             call for call in store.book.values_batch_get.call_args_list
             if call.args[0] == ["'Egresos'!A2:B"]
         ]
         self.assertEqual(len(history_calls), 1)
+
+        # Guardar un egreso invalida el caché de historial.
+        store._dropdown_cache = {
+            ("Egresos", "B2"): (["Comida", "Gustito", "Otros"], float("inf")),
+            ("Egresos", "G2"): (["Itaú", "MercadoPago"], float("inf")),
+        }
+        history_values.append(["shampoo", "Gustito"])
+        self.assertTrue(store.save(parse_message("gasto | shampoo | Gustito | 1 | 200 | Itaú", date(2026, 10, 2)), "1:1"))
+        self.assertEqual(store.infer_expense_types(["shampoo"]), ["Gustito"])
+        history_calls = [
+            call for call in store.book.values_batch_get.call_args_list
+            if call.args[0] == ["'Egresos'!A2:B"]
+        ]
+        self.assertEqual(len(history_calls), 2)
+
+        # Editar una fila de Egresos también invalida el caché de historial.
+        history_values.append(["jabon", "Comida"])
+        edits = parse_row_edits("2- jabon | Comida", "Egresos", date(2026, 10, 2))
+        self.assertTrue(store.apply_edits(edits, "1:2"))
+        self.assertEqual(store.infer_expense_types(["jabon"]), ["Comida"])
+        history_calls = [
+            call for call in store.book.values_batch_get.call_args_list
+            if call.args[0] == ["'Egresos'!A2:B"]
+        ]
+        self.assertEqual(len(history_calls), 3)
+
+    def test_store_resolve_account(self):
+        store = self.make_store()
+        store.book.fetch_sheet_metadata.return_value = {
+            "sheets": [{"data": [{"rowData": [{"values": [{
+                "dataValidation": {
+                    "condition": {
+                        "type": "ONE_OF_LIST",
+                        "values": [{"userEnteredValue": v} for v in ("Itaú", "MercadoPago", "Efectivo")],
+                    }
+                }
+            }]}]}]}],
+        }
+        self.assertEqual(store.resolve_account(""), "Itaú")
+        self.assertEqual(store.resolve_account(" - "), "Itaú")
+        self.assertEqual(store.resolve_account("mp"), "MercadoPago")
+        with self.assertRaises(InputError):
+            store.resolve_account("inexistente")
 
 
 if __name__ == "__main__":

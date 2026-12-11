@@ -1,6 +1,7 @@
 """OCR local con Tesseract + Pillow y parser de tickets de compra."""
 
 import io
+import math
 import os
 import re
 import shutil
@@ -9,39 +10,54 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
-_DETECTED_LANG: str | None = None
+_DETECTED_LANGS: dict[str, str] = {}
+
+OCR_TIMEOUT_SECONDS = 25
+MAX_UPSCALE_FACTOR = 2.5
+MAX_IMAGE_DIMENSION = 4000
+MAX_IMAGE_PIXELS_PROCESSED = 16_000_000
 
 _DATE_DMY_RE = re.compile(r"\b(\d{1,2})[/\-](\d{1,2})[/\-](20\d{2}|19\d{2})\b")
 _DATE_YMD_RE = re.compile(r"\b(20\d{2}|19\d{2})[/\-](\d{1,2})[/\-](\d{1,2})\b")
+_DATE_DMY2_RE = re.compile(r"(?<!\d)(\d{1,2})[/\-](\d{1,2})[/\-](\d{2})(?!\d)")
 
 _UNIT_PATTERN = r"(?:KG|KGS|KILO|GR|GRS|G|UN|UNI|UNID|U|UD|LT|LTS|L|ML|CC|PAQ|PZA|CJ)"
-_PRICE_PATTERN = r"(?:\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})|\d+(?:[.,]\d{1,2})?)"
+_PRICE_PATTERN = r"(?:\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)"
 _QTY_PATTERN = r"\d+(?:[.,]\d{1,4})?"
 
 # Línea del estilo: "0.066 KG x 679.00" o "1.000 UN x 150.00" o "2 x 50,00"
 _QTY_PRICE_LINE_RE = re.compile(
-    rf"^\s*({_QTY_PATTERN})\s*(?:{_UNIT_PATTERN}\.?)?\s*[xX×*]\s*\$?\s*({_PRICE_PATTERN})"
-    rf"(?:\s+\$?\s*{_PRICE_PATTERN})?\s*$"
+    rf"^\s*({_QTY_PATTERN})\s*(?:({_UNIT_PATTERN})\.?)?\s*[xX×*]\s*\$?\s*({_PRICE_PATTERN})"
+    rf"(?:\s+\$?\s*({_PRICE_PATTERN}))?\s*$",
+    re.IGNORECASE,
 )
 # Línea combinada: "BIZCOCHOS KG 0.066 KG x 679.00 44.81"
 _PRODUCT_THEN_QTY_PRICE_RE = re.compile(
-    rf"^\s*(.+?)\s+({_QTY_PATTERN})\s*(?:{_UNIT_PATTERN}\.?)?\s*[xX×*]\s*\$?\s*({_PRICE_PATTERN})"
-    rf"(?:\s+\$?\s*{_PRICE_PATTERN})?\s*$"
+    rf"^\s*(.+?)\s+({_QTY_PATTERN})\s*(?:({_UNIT_PATTERN})\.?)?\s*[xX×*]\s*(\$?)\s*({_PRICE_PATTERN})"
+    rf"(?:\s+\$?\s*({_PRICE_PATTERN}))?\s*$",
+    re.IGNORECASE,
 )
 # Línea combinada inversa: "2 x 150.00 YERBA CAMPOCLARO 300.00"
 _QTY_PRICE_THEN_PRODUCT_RE = re.compile(
-    rf"^\s*({_QTY_PATTERN})\s*(?:{_UNIT_PATTERN}\.?)?\s*[xX×*]\s*\$?\s*({_PRICE_PATTERN})\s+(.+?)\s*$"
+    rf"^\s*({_QTY_PATTERN})\s*(?:({_UNIT_PATTERN})\.?)?\s*[xX×*]\s*\$?\s*({_PRICE_PATTERN})\s+(.+?)\s*$",
+    re.IGNORECASE,
 )
-# Precio decimal al final de la línea (ej. "BIZCOCHOS KG    44.81" o "Desc. Ley 19210  -3.46")
+# Precio decimal al final de la línea (ej. "BIZCOCHOS KG 44.81", "Desc. Ley 19210 $ -3.46", "PROMO -$ 50.00", "DESC 10.00-")
 _TRAILING_DECIMAL_PRICE_RE = re.compile(
-    r"^(.*?)\s+\$?\s*(-?\d{1,3}(?:[.,]\d{3})*[.,]\d{2}|-?\d+[.,]\d{2})\s*[A-Za-z*]?\s*$"
+    r"^(.*?)\s+(?:(-\s*\$\s*|\$\s*-\s*|\$\s*|-(?=\d)))?"
+    r"(\d{1,3}(?:[.,]\d{3})*[.,]\d{2}|\d+[.,]\d{2})(-)?\s*[A-Za-z*]?\s*$"
 )
 _LEADING_CODE_RE = re.compile(r"^\d{5,14}\s+")
 
 # Marcadores de fin de lista de productos en tickets.
+_TOTAL_STOP_PATTERN = (
+    r"total(?:\s*(?::|\$|\d|$)|"
+    r"\s+(?:a\s+pagar|general|neto|bruto|uyu|usd|ars|pesos|compra|ticket|factura|items|articulos)\b)"
+)
 _FOOTER_STOP_RE = re.compile(
-    r"^(?:(?:sub\s*)?total\b|pago\s+total\b|importe\s+total\b|a\s+pagar\b|"
-    r"tarjeta\b|efectivo\b|cambio\b|vuelto\b|desc\.?\s*ley\b|"
+    rf"^(?:sub[\s-]*total\b|{_TOTAL_STOP_PATTERN}|pago\s+total\b|importe\s+total\b|a\s+pagar\b|"
+    r"tarjeta\b|visa\b|master(?:card)?\b|maestro\b|debito\b|credito\b|"
+    r"efectivo\b|cambio\b|vuelto\b|redondeo\b|desc\.?\s*ley\b|"
     r"aplica\s+devolucion\b|adenda\b|cajera?\b|gracias\b)"
 )
 
@@ -50,9 +66,13 @@ _NON_PRODUCT_RE = re.compile(
     r"(?:^|\b)(?:supermercados?|disco\s+del\s+uruguay|devoto|geant|tienda\s+inglesa|"
     r"r\.?u\.?t\.?|telefonos?|tel\.?|montevideo|uruguay|sucursal|"
     r"e-?ticket|consumo\s+final|contado|moneda|uyu|usd|ars|"
-    r"subtotal|pago\s+total|tarjeta|cambio|vuelto|desc\.?\s*ley|descuento|bonif(?:icacion)?|"
+    r"sub[\s-]*total|pago\s+total|tarjeta|visa|mastercard|maestro|cambio|vuelto|redondeo|"
+    r"desc\.?\s*ley|descuento|bonif(?:icacion)?|"
     r"devolucion|iva|factura|adenda|puntaje|saldo|cajera|comprobante|cfe|gracias)\b"
-    r"|^(?:disco|tata|total|pago|local|caja|fecha|hora|trans)\b"
+    rf"|^disco(?:\s+s\.?a\.?|\s+local\b|\s+sucursal\b|\s*$)"
+    rf"|^caja(?:\s*:|\s*#|\s*\d|\s*$)"
+    rf"|^{_TOTAL_STOP_PATTERN}"
+    r"|^(?:tata|pago|local|fecha|hora|trans)\b"
 )
 
 
@@ -87,18 +107,21 @@ def _parse_receipt_decimal(raw: str, *, is_quantity: bool = False) -> Decimal | 
             normalized = cleaned.replace(".", "").replace(",", ".")
         else:
             normalized = cleaned.replace(",", "")
-    elif "," in cleaned:
-        parts = cleaned.split(",")
-        if len(parts) == 2 and len(parts[1]) == 3 and not is_quantity and len(parts[0]) <= 3:
-            normalized = cleaned.replace(",", "")
-        else:
+    elif "," in cleaned or "." in cleaned:
+        sep = "," if "," in cleaned else "."
+        parts = cleaned.split(sep)
+        is_thousands_group = (
+            len(parts) >= 2
+            and 1 <= len(parts[0]) <= 3
+            and not parts[0].startswith("0")
+            and all(len(part) == 3 for part in parts[1:])
+        )
+        if is_thousands_group and (not is_quantity or len(parts) > 2):
+            normalized = cleaned.replace(sep, "")
+        elif len(parts) == 2:
             normalized = cleaned.replace(",", ".")
-    elif "." in cleaned:
-        parts = cleaned.split(".")
-        if len(parts) == 2 and len(parts[1]) == 3 and not is_quantity and len(parts[0]) <= 3:
-            normalized = cleaned.replace(".", "")
         else:
-            normalized = cleaned
+            return None
     else:
         normalized = cleaned
     try:
@@ -120,6 +143,27 @@ def _clean_decimal(value: Decimal, *, max_decimals: int) -> Decimal:
     return normalized
 
 
+def _parse_receipt_price(raw: str) -> Decimal | None:
+    value = _parse_receipt_decimal(raw, is_quantity=False)
+    if value is None:
+        return None
+    cleaned = _clean_decimal(value, max_decimals=2)
+    return cleaned if cleaned > 0 else None
+
+
+def _parse_receipt_qty(raw: str) -> Decimal | None:
+    value = _parse_receipt_decimal(raw, is_quantity=True)
+    if value is None:
+        return None
+    cleaned = _clean_decimal(value, max_decimals=4)
+    return cleaned if cleaned > 0 else None
+
+
+def _amounts_match(expected: Decimal, actual: Decimal) -> bool:
+    tolerance = max(Decimal("0.05"), actual * Decimal("0.02"))
+    return abs(expected - actual) <= tolerance
+
+
 def format_receipt_number(value: Decimal, *, is_price: bool = False) -> str:
     """Formatea un Decimal al formato español compatible con messages.number()."""
     cleaned = _clean_decimal(value, max_decimals=2 if is_price else 4)
@@ -132,7 +176,8 @@ def format_receipt_number(value: Decimal, *, is_price: bool = False) -> str:
 
 def _clean_product_name(raw: str) -> str:
     text = _LEADING_CODE_RE.sub("", raw.strip())
-    text = re.sub(r"\s+", " ", text).strip(" -|*.;:")
+    text = re.sub(r"[|;\r\n\t]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" -|*.;:/")
     return text.lower()
 
 
@@ -145,24 +190,70 @@ def _is_valid_product_name(name: str) -> bool:
     norm = _normalize_ascii(name)
     if _NON_PRODUCT_RE.search(norm):
         return False
-    return not _DATE_DMY_RE.search(name) and not _DATE_YMD_RE.search(name)
+    return not (
+        _DATE_DMY_RE.search(name)
+        or _DATE_YMD_RE.search(name)
+        or _DATE_DMY2_RE.search(name)
+    )
 
 
 def extract_receipt_date(text: str) -> date | None:
-    """Busca la primera fecha válida (DD/MM/AAAA o AAAA-MM-DD) en el texto del ticket."""
+    """Busca la primera fecha válida (DD/MM/AAAA, AAAA-MM-DD o DD/MM/AA) en el ticket."""
+    candidates: list[tuple[int, date]] = []
     for match in _DATE_DMY_RE.finditer(text):
         day, month, year = map(int, match.groups())
         try:
-            return date(year, month, day)
+            candidates.append((match.start(), date(year, month, day)))
         except ValueError:
             continue
     for match in _DATE_YMD_RE.finditer(text):
         year, month, day = map(int, match.groups())
         try:
-            return date(year, month, day)
+            candidates.append((match.start(), date(year, month, day)))
         except ValueError:
             continue
-    return None
+    for match in _DATE_DMY2_RE.finditer(text):
+        day, month, short_year = map(int, match.groups())
+        try:
+            candidates.append((match.start(), date(2000 + short_year, month, day)))
+        except ValueError:
+            continue
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+
+
+def _extract_trailing_price(line: str) -> tuple[str, Decimal | None, bool] | None:
+    """Si la línea termina en precio decimal, devuelve (raw_name, precio_o_None, es_negativo)."""
+    match = _TRAILING_DECIMAL_PRICE_RE.match(line)
+    if not match:
+        return None
+    raw_name, prefix, raw_price, trailing_minus = match.groups()
+    is_negative = bool(trailing_minus) or (prefix is not None and "-" in prefix)
+    if is_negative:
+        return raw_name, None, True
+    return raw_name, _parse_receipt_price(raw_price), False
+
+
+def _peek_next_product_line(lines: list[str], next_index: int) -> tuple[bool, Decimal | None]:
+    """Inspecciona la línea siguiente: (parece_producto_valido, precio_si_tiene)."""
+    if next_index >= len(lines):
+        return False, None
+    next_line = lines[next_index]
+    if _FOOTER_STOP_RE.match(_normalize_ascii(next_line)):
+        return False, None
+    if _QTY_PRICE_LINE_RE.match(next_line):
+        return False, None
+    trailing = _extract_trailing_price(next_line)
+    if trailing is not None:
+        raw_name, price, is_negative = trailing
+        if is_negative or price is None:
+            return False, None
+        name = _clean_product_name(raw_name)
+        return (_is_valid_product_name(name), price) if _is_valid_product_name(name) else (False, None)
+    candidate_name = _clean_product_name(next_line)
+    return (_is_valid_product_name(candidate_name), None)
 
 
 def parse_receipt_text(text: str) -> ParsedReceipt:
@@ -190,7 +281,7 @@ def parse_receipt_text(text: str) -> ParsedReceipt:
                 unit_price=_clean_decimal(line_price, max_decimals=2),
             ))
 
-    for line in lines:
+    for idx, line in enumerate(lines):
         norm_line = _normalize_ascii(line)
         if _FOOTER_STOP_RE.match(norm_line):
             if items or pending_candidate is not None:
@@ -198,74 +289,108 @@ def parse_receipt_text(text: str) -> ParsedReceipt:
                 break
             continue
 
-        # 1. Línea pura "CANT [UNIDAD] x PRECIO" (formato Grupo Disco / Devoto / Géant)
+        # 1. Línea pura "CANT [UNIDAD] x PRECIO [TOTAL]" (formato Grupo Disco / Devoto / Géant)
         qp_match = _QTY_PRICE_LINE_RE.match(line)
         if qp_match:
-            qty = _parse_receipt_decimal(qp_match.group(1), is_quantity=True)
-            unit_price = _parse_receipt_decimal(qp_match.group(2), is_quantity=False)
-            if qty is not None and unit_price is not None:
+            qty = _parse_receipt_qty(qp_match.group(1))
+            unit_price = _parse_receipt_price(qp_match.group(3))
+            raw_total = qp_match.group(4)
+            total_ok = True
+            if raw_total is not None and qty is not None and unit_price is not None:
+                parsed_total = _parse_receipt_price(raw_total)
+                total_ok = parsed_total is not None and _amounts_match(qty * unit_price, parsed_total)
+            if qty is not None and unit_price is not None and total_ok:
+                expected_total = qty * unit_price
+                next_is_product, next_price = _peek_next_product_line(lines, idx + 1)
                 if pending_candidate is not None:
-                    name, _ = pending_candidate
-                    pending_candidate = None
-                    items.append(ReceiptItem(
-                        product=name,
-                        quantity=_clean_decimal(qty, max_decimals=4),
-                        unit_price=_clean_decimal(unit_price, max_decimals=2),
-                    ))
+                    cand_name, cand_price = pending_candidate
+                    if cand_price is not None:
+                        if _amounts_match(expected_total, cand_price):
+                            pending_candidate = None
+                            items.append(ReceiptItem(product=cand_name, quantity=qty, unit_price=unit_price))
+                        elif (
+                            (next_price is not None and _amounts_match(expected_total, next_price))
+                            or (next_is_product and next_price is None)
+                        ):
+                            flush_pending_candidate()
+                            pending_qty_price = (qty, unit_price)
+                        else:
+                            pending_candidate = None
+                            items.append(ReceiptItem(product=cand_name, quantity=qty, unit_price=unit_price))
+                    elif next_price is not None and _amounts_match(expected_total, next_price):
+                        # La línea anterior sin precio era un encabezado/dirección, no un producto.
+                        pending_candidate = None
+                        pending_qty_price = (qty, unit_price)
+                    else:
+                        pending_candidate = None
+                        items.append(ReceiptItem(product=cand_name, quantity=qty, unit_price=unit_price))
                 else:
-                    pending_qty_price = (
-                        _clean_decimal(qty, max_decimals=4),
-                        _clean_decimal(unit_price, max_decimals=2),
-                    )
-            continue
+                    pending_qty_price = (qty, unit_price)
+                continue
 
         # 2. Línea combinada "PRODUCTO CANT x PRECIO [TOTAL]"
         prod_qp = _PRODUCT_THEN_QTY_PRICE_RE.match(line)
         if prod_qp:
-            name = _clean_product_name(prod_qp.group(1))
-            qty = _parse_receipt_decimal(prod_qp.group(2), is_quantity=True)
-            unit_price = _parse_receipt_decimal(prod_qp.group(3), is_quantity=False)
+            raw_name, raw_qty, unit, currency, raw_unit_price, raw_total = prod_qp.groups()
+            name = _clean_product_name(raw_name)
+            qty = _parse_receipt_qty(raw_qty)
+            unit_price = _parse_receipt_price(raw_unit_price)
             if _is_valid_product_name(name) and qty is not None and unit_price is not None:
-                flush_pending_candidate()
-                pending_qty_price = None
-                items.append(ReceiptItem(
-                    product=name,
-                    quantity=_clean_decimal(qty, max_decimals=4),
-                    unit_price=_clean_decimal(unit_price, max_decimals=2),
-                ))
-                continue
+                accept = False
+                if raw_total is not None:
+                    parsed_total = _parse_receipt_price(raw_total)
+                    accept = parsed_total is not None and _amounts_match(qty * unit_price, parsed_total)
+                else:
+                    next_is_qp = idx + 1 < len(lines) and bool(_QTY_PRICE_LINE_RE.match(lines[idx + 1]))
+                    has_price_clue = (
+                        bool(unit)
+                        or bool(currency)
+                        or "." in raw_unit_price
+                        or "," in raw_unit_price
+                        or "." in raw_qty
+                        or "," in raw_qty
+                    )
+                    accept = has_price_clue and not next_is_qp
+                if accept:
+                    flush_pending_candidate()
+                    pending_qty_price = None
+                    items.append(ReceiptItem(product=name, quantity=qty, unit_price=unit_price))
+                    continue
 
         # 3. Línea combinada inversa "CANT x PRECIO PRODUCTO [TOTAL]"
         qp_prod = _QTY_PRICE_THEN_PRODUCT_RE.match(line)
         if qp_prod:
-            qty = _parse_receipt_decimal(qp_prod.group(1), is_quantity=True)
-            unit_price = _parse_receipt_decimal(qp_prod.group(2), is_quantity=False)
-            raw_name = qp_prod.group(3)
-            trailing = _TRAILING_DECIMAL_PRICE_RE.match(raw_name)
-            if trailing:
-                raw_name = trailing.group(1)
+            qty = _parse_receipt_qty(qp_prod.group(1))
+            unit_price = _parse_receipt_price(qp_prod.group(3))
+            raw_name = qp_prod.group(4)
+            trailing = _extract_trailing_price(raw_name)
+            total_ok = True
+            if trailing is not None:
+                stripped_name, trailing_price, is_negative = trailing
+                if is_negative:
+                    total_ok = False
+                elif trailing_price is not None and qty is not None and unit_price is not None:
+                    if _amounts_match(qty * unit_price, trailing_price):
+                        raw_name = stripped_name
+                    else:
+                        total_ok = False
             name = _clean_product_name(raw_name)
-            if _is_valid_product_name(name) and qty is not None and unit_price is not None:
+            if total_ok and _is_valid_product_name(name) and qty is not None and unit_price is not None:
                 flush_pending_candidate()
                 pending_qty_price = None
-                items.append(ReceiptItem(
-                    product=name,
-                    quantity=_clean_decimal(qty, max_decimals=4),
-                    unit_price=_clean_decimal(unit_price, max_decimals=2),
-                ))
+                items.append(ReceiptItem(product=name, quantity=qty, unit_price=unit_price))
                 continue
 
         # 4. Línea candidata a producto (con o sin precio decimal al final)
-        trailing = _TRAILING_DECIMAL_PRICE_RE.match(line)
-        if trailing:
-            raw_name, raw_price = trailing.group(1), trailing.group(2)
+        trailing = _extract_trailing_price(line)
+        if trailing is not None:
+            raw_name, price, is_negative = trailing
             # Ignorar líneas negativas (descuentos, devoluciones)
-            if raw_price.startswith("-"):
+            if is_negative:
                 flush_pending_candidate()
                 pending_qty_price = None
                 continue
             name = _clean_product_name(raw_name)
-            price = _parse_receipt_decimal(raw_price, is_quantity=False)
             if _is_valid_product_name(name) and price is not None:
                 if pending_qty_price is not None:
                     qty, unit_price = pending_qty_price
@@ -309,48 +434,70 @@ def _resolve_tesseract_cmd(tesseract_cmd: str = "") -> str:
     return "tesseract"
 
 
-def _resolve_tesseract_lang(pytesseract_mod, explicit_lang: str = "") -> str:
-    global _DETECTED_LANG
+def _resolve_tesseract_lang(pytesseract_mod, explicit_lang: str = "", *, cmd_key: str = "") -> str:
     if explicit_lang:
         return explicit_lang
     env_lang = os.getenv("OCR_LANG", "").strip()
     if env_lang:
         return env_lang
-    if _DETECTED_LANG is not None:
-        return _DETECTED_LANG
+    cached = _DETECTED_LANGS.get(cmd_key)
+    if cached is not None:
+        return cached
     try:
         available = set(pytesseract_mod.get_languages(config=""))
     except Exception:  # noqa: BLE001
-        available = set()
+        # No cachear el fallback si get_languages() falló transitoriamente.
+        return "eng"
     if "spa" in available and "eng" in available:
-        _DETECTED_LANG = "spa+eng"
+        detected = "spa+eng"
     elif "spa" in available:
-        _DETECTED_LANG = "spa"
+        detected = "spa"
     else:
-        _DETECTED_LANG = "eng"
-    return _DETECTED_LANG
+        detected = "eng"
+    _DETECTED_LANGS[cmd_key] = detected
+    return detected
 
 
 def preprocess_receipt_image(image_bytes: bytes):
-    """Preprocesa la foto con Pillow (orientación EXIF, escala de grises, contraste y nitidez)."""
+    """Preprocesa la foto con Pillow (orientación EXIF, transparencia, escala segura, contraste y nitidez)."""
     try:
         from PIL import Image, ImageFilter, ImageOps
     except ImportError as exc:
         raise OcrError("Falta instalar Pillow (pip install -r requirements.txt).") from exc
     try:
-        image = Image.open(io.BytesIO(image_bytes))
-        image = ImageOps.exif_transpose(image)
-        image = image.convert("L")
-    except Exception as exc:  # noqa: BLE001
+        with Image.open(io.BytesIO(image_bytes)) as opened:
+            image = ImageOps.exif_transpose(opened)
+            if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+                rgba = image.convert("RGBA")
+                background = Image.new("RGB", rgba.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.getchannel("A"))
+                image = background.convert("L")
+            else:
+                image = image.convert("L")
+    except Exception as exc:
         raise OcrError("No pude abrir la imagen recibida.") from exc
 
     width, height = image.size
-    if 0 < width < 1200:
-        scale = 1600 / width
-        image = image.resize((int(width * scale), int(height * scale)), Image.Resampling.LANCZOS)
+    if width <= 0 or height <= 0:
+        raise OcrError("La imagen recibida no tiene dimensiones válidas.")
+
+    scale = 1.0
+    if width < 1200:
+        scale = min(MAX_UPSCALE_FACTOR, 1600 / width)
     elif width > 2400:
         scale = 2000 / width
-        image = image.resize((int(width * scale), int(height * scale)), Image.Resampling.LANCZOS)
+
+    max_dim = max(width * scale, height * scale)
+    if max_dim > MAX_IMAGE_DIMENSION:
+        scale *= MAX_IMAGE_DIMENSION / max_dim
+    total_pixels = (width * scale) * (height * scale)
+    if total_pixels > MAX_IMAGE_PIXELS_PROCESSED:
+        scale *= math.sqrt(MAX_IMAGE_PIXELS_PROCESSED / total_pixels)
+
+    new_width = max(1, round(width * scale))
+    new_height = max(1, round(height * scale))
+    if (new_width, new_height) != (width, height):
+        image = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
 
     image = ImageOps.autocontrast(image, cutoff=2)
     image = image.filter(ImageFilter.SHARPEN)
@@ -362,6 +509,7 @@ def extract_text_from_image(
     *,
     lang: str = "",
     tesseract_cmd: str = "",
+    timeout: int = OCR_TIMEOUT_SECONDS,
 ) -> str:
     """Ejecuta Tesseract OCR localmente sobre los bytes de una foto de ticket."""
     try:
@@ -369,15 +517,29 @@ def extract_text_from_image(
     except ImportError as exc:
         raise OcrError("Falta instalar pytesseract (pip install -r requirements.txt).") from exc
 
-    pytesseract.pytesseract.tesseract_cmd = _resolve_tesseract_cmd(tesseract_cmd)
+    resolved_cmd = _resolve_tesseract_cmd(tesseract_cmd)
+    pytesseract.pytesseract.tesseract_cmd = resolved_cmd
     image = preprocess_receipt_image(image_bytes)
-    selected_lang = _resolve_tesseract_lang(pytesseract, explicit_lang=lang)
     try:
-        return pytesseract.image_to_string(image, lang=selected_lang, config="--oem 3 --psm 6")
+        selected_lang = _resolve_tesseract_lang(pytesseract, explicit_lang=lang, cmd_key=resolved_cmd)
+        return pytesseract.image_to_string(
+            image,
+            lang=selected_lang,
+            config="--oem 3 --psm 6",
+            timeout=timeout,
+        )
     except pytesseract.TesseractNotFoundError as exc:
         raise OcrError(
             "Tesseract OCR no está instalado en este sistema. "
             "Instalalo (ej. sudo apt install tesseract-ocr tesseract-ocr-spa) o configurá TESSERACT_CMD."
         ) from exc
-    except Exception as exc:  # noqa: BLE001
+    except RuntimeError as exc:
+        if "timeout" in str(exc).lower():
+            raise OcrError("El OCR tardó demasiado en procesar la imagen. Probá con una foto más liviana o nítida.") from exc
         raise OcrError(f"Error al ejecutar Tesseract OCR ({type(exc).__name__}).") from exc
+    except Exception as exc:
+        raise OcrError(f"Error al ejecutar Tesseract OCR ({type(exc).__name__}).") from exc
+    finally:
+        close_fn = getattr(image, "close", None)
+        if callable(close_fn):
+            close_fn()

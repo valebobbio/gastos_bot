@@ -65,7 +65,13 @@ SHOW_FORMATS = {
 }
 DEFAULT_ACCOUNT = "Itaú"
 DEFAULT_SHOW_COUNT = 5
+MAX_MOVEMENTS_PER_MESSAGE = 50
 RECEIPT_DRAFT_HEADER = "Ticket detectado (borrador):"
+RECEIPT_DRAFT_FOOTER_PREFIX = 'Respondé "ok"'
+_RECEIPT_DRAFT_HEADER_RE = re.compile(
+    r"^Ticket detectado \(borrador\):(?:\s+#([A-Za-z0-9_-]+))?(?:\s+\((\d+)/(\d+)\))?$"
+    r"|^Ticket detectado \(borrador(?:\s+#([A-Za-z0-9_-]+))?(?:(?:,\s*|\s+)(\d+)/(\d+))?\):$"
+)
 
 
 class InputError(ValueError):
@@ -86,7 +92,7 @@ def _parse_multiline(text: str, parse_item, *, empty_msg: str, limit_msg: str, e
     lines = [(i, line.strip()) for i, line in enumerate(text.splitlines(), 1) if line.strip()]
     if not lines:
         raise InputError(empty_msg)
-    if len(lines) > 50:
+    if len(lines) > MAX_MOVEMENTS_PER_MESSAGE:
         raise InputError(limit_msg)
     items = []
     errors = []
@@ -218,18 +224,51 @@ def extract_show_sheet(reply_text: str) -> str | None:
     return None
 
 
+def format_receipt_draft_header(draft_id: str = "", *, part: int = 1, total_parts: int = 1) -> str:
+    """Formatea el encabezado de un borrador de ticket (con ID y parte opcionales)."""
+    parts = [RECEIPT_DRAFT_HEADER]
+    if draft_id:
+        parts.append(f"#{draft_id}")
+    if total_parts > 1:
+        parts.append(f"({part}/{total_parts})")
+    return " ".join(parts)
+
+
+def extract_receipt_draft_info(reply_text: str) -> tuple[str, str | None] | None:
+    """Extrae (texto_borrador, id_borrador) desde un mensaje de borrador de OCR."""
+    lines = reply_text.splitlines()
+    if not lines:
+        return None
+    header_match = _RECEIPT_DRAFT_HEADER_RE.match(lines[0].strip())
+    if not header_match:
+        return None
+    raw_id = header_match.group(1) or header_match.group(4)
+    part_num = header_match.group(2) or header_match.group(5)
+    draft_id = f"{raw_id}-p{part_num}" if (raw_id and part_num) else raw_id
+    draft_lines: list[str] = []
+    for index, line in enumerate(lines[1:], 1):
+        stripped = line.strip()
+        if stripped.startswith(RECEIPT_DRAFT_FOOTER_PREFIX):
+            break
+        if not stripped:
+            # Permite líneas vacías entre ítems si el usuario editó un borrador copiado,
+            # pero corta si lo que sigue es el pie o texto libre sin separadores de campos.
+            rest_non_empty = [ln.strip() for ln in lines[index + 1:] if ln.strip()]
+            if not rest_non_empty or rest_non_empty[0].startswith(RECEIPT_DRAFT_FOOTER_PREFIX):
+                break
+            if not any("|" in ln or ";" in ln or "  " in ln for ln in rest_non_empty):
+                break
+            continue
+        draft_lines.append(stripped)
+    if not draft_lines:
+        return None
+    return "\n".join(draft_lines), draft_id
+
+
 def extract_receipt_draft(reply_text: str) -> str | None:
     """Extrae las líneas de borrador desde una respuesta de OCR de ticket."""
-    lines = reply_text.splitlines()
-    if not lines or lines[0].strip() != RECEIPT_DRAFT_HEADER:
-        return None
-    draft_lines: list[str] = []
-    for line in lines[1:]:
-        stripped = line.strip()
-        if not stripped:
-            break
-        draft_lines.append(stripped)
-    return "\n".join(draft_lines) if draft_lines else None
+    info = extract_receipt_draft_info(reply_text)
+    return info[0] if info is not None else None
 
 
 def parse_row_edit_line(line: str, sheet: str, today: date) -> RowEdit:

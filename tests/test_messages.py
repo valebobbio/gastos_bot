@@ -3,11 +3,15 @@ from datetime import date
 from decimal import Decimal
 
 from messages import (
+    RECEIPT_DRAFT_HEADER,
     AdjustmentQuery,
     InputError,
     ShowQuery,
     SummaryQuery,
+    extract_receipt_draft,
+    extract_receipt_draft_info,
     extract_show_sheet,
+    format_receipt_draft_header,
     format_show_header,
     number,
     parse_adjustment_query,
@@ -273,6 +277,37 @@ class MessageTests(unittest.TestCase):
             parse_message("carne; comida; 1; 1.500; -", TODAY)
         with self.assertRaises(InputError):
             parse_message("carne; comida; 0,12345; 100; -", TODAY)
+
+    def test_receipt_draft_header_and_extraction(self):
+        self.assertEqual(format_receipt_draft_header(), RECEIPT_DRAFT_HEADER)
+        self.assertEqual(format_receipt_draft_header("70"), "Ticket detectado (borrador): #70")
+        self.assertEqual(
+            format_receipt_draft_header("70", part=2, total_parts=3),
+            "Ticket detectado (borrador): #70 (2/3)",
+        )
+
+        msg = (
+            "Ticket detectado (borrador): #70\n"
+            "pan | Comida | 1 | 100 | Itaú | 10/12/2026\n"
+            "leche | Comida | 2 | 50 | Itaú | 10/12/2026\n\n"
+            'Respondé "ok" (o "si") para guardar.'
+        )
+        expected_draft = (
+            "pan | Comida | 1 | 100 | Itaú | 10/12/2026\n"
+            "leche | Comida | 2 | 50 | Itaú | 10/12/2026"
+        )
+        self.assertEqual(extract_receipt_draft_info(msg), (expected_draft, "70"))
+        self.assertEqual(extract_receipt_draft(msg), expected_draft)
+
+        # Soporta parte y borrador copiado/editado con línea vacía intermedia o sin línea vacía antes del pie.
+        multipart = (
+            "Ticket detectado (borrador): #70 (2/2)\n"
+            "pan | Comida | 1 | 100 | Itaú | 10/12/2026\n\n"
+            "leche | Comida | 2 | 50 | Itaú | 10/12/2026\n"
+            'Respondé "ok" para guardar.'
+        )
+        self.assertEqual(extract_receipt_draft_info(multipart), (expected_draft, "70-p2"))
+        self.assertIsNone(extract_receipt_draft("Guardados 2 movimientos"))
 
 
 if __name__ == "__main__":

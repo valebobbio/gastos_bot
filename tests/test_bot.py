@@ -20,6 +20,7 @@ from bot import (
     types_command,
 )
 from messages import RECEIPT_DRAFT_HEADER, InputError, Movement, format_show_header
+from ocr import OcrError
 from sheets import SummaryRow
 
 
@@ -370,32 +371,230 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("yerba campoclaro | Comida | 1 | 150 | MercadoPago | 10/12/2026", draft_reply)
         store.save.assert_not_called()
 
-        # Confirmar con "ok" guarda los movimientos del borrador.
+        # Confirmar con "ok" guarda los movimientos del borrador con clave unificada por foto.
         confirm_update, confirm_context, _ = self.setup_context("ok")
         confirm_context.application.bot_data["store"] = store
         await register(confirm_update, confirm_context)
         store.save.assert_called_once()
-        movements = store.save.call_args.args[0]
+        movements, saved_key = store.save.call_args.args
+        self.assertEqual(saved_key, "123:draft:70")
         self.assertEqual(len(movements), 2)
         self.assertEqual(movements[0].values[0], "bizcochos kg")
         self.assertEqual(movements[0].values[3], Decimal("0.066"))
         self.assertEqual(movements[0].values[4], Decimal(679))
         self.assertNotIn(123, bot._pending_receipts)
 
-        # También permite confirmar respondiendo al borrador incluso tras un reinicio.
+        # Responder "si" al mismo borrador usa la MISMA clave de idempotencia (evita duplicar).
         store.save.reset_mock()
+        store.save.return_value = False
         reply_ok_update, reply_ok_context, _ = self.setup_context("si", reply_text=draft_reply)
         reply_ok_context.application.bot_data["store"] = store
         await register(reply_ok_update, reply_ok_context)
         store.save.assert_called_once()
+        self.assertEqual(store.save.call_args.args[1], "123:draft:70")
+        self.assertIn("no se duplicó", reply_ok_update.effective_message.reply_text.call_args.args[0])
 
         # Cancelar descarta el borrador pendiente.
-        bot._pending_receipts[123] = "pan | Comida | 1 | 100 | Itaú"
+        bot._pending_receipts[123] = [("pan | Comida | 1 | 100 | Itaú", "123:draft:80")]
         cancel_update, cancel_context, cancel_store = self.setup_context("cancelar")
         await register(cancel_update, cancel_context)
         cancel_store.save.assert_not_called()
         self.assertNotIn(123, bot._pending_receipts)
         self.assertIn("descartado", cancel_update.effective_message.reply_text.call_args.args[0])
+
+    async def test_confirm_or_cancel_without_pending_draft_gives_helpful_ux(self):
+        bot._pending_receipts.clear()
+        for word, expected_fragment in (("ok", "No hay ningún borrador"), ("cancelar", "No hay ningún borrador")):
+            with self.subTest(word=word):
+                update, context, store = self.setup_context(word)
+                await register(update, context)
+                store.save.assert_not_called()
+                reply = update.effective_message.reply_text.call_args.args[0]
+                self.assertIn(expected_fragment, reply)
+
+    async def test_reply_cancel_old_draft_does_not_clear_newer_pending_draft(self):
+        bot._pending_receipts[123] = [("nuevo | Comida | 1 | 200 | Itaú", "123:draft:99")]
+        old_draft = "Ticket detectado (borrador): #50\nviejo | Comida | 1 | 100 | Itaú\n\nRespondé \"ok\"."
+        update, context, _ = self.setup_context("cancelar", reply_text=old_draft)
+        await register(update, context)
+        self.assertIn(123, bot._pending_receipts)
+        self.assertEqual(bot._pending_receipts[123][0][1], "123:draft:99")
+
+    async def test_mobile_copy_paste_of_full_draft_saves_cleanly(self):
+        bot._pending_receipts.clear()
+        pasted = (
+            "Ticket detectado (borrador): #70\n"
+            "pan flauta | Comida | 1 | 85 | Itaú | 10/12/2026\n"
+            "leche | Comida | 2 | 50 | Itaú | 10/12/2026\n\n"
+            'Respondé "ok" (o "si") para guardar, "cancelar" para descartar, '
+            "o enviá el borrador corregido directamente."
+        )
+        update, context, store = self.setup_context(pasted)
+        await register(update, context)
+        store.save.assert_called_once()
+        movements = store.save.call_args.args[0]
+        self.assertEqual(len(movements), 2)
+        self.assertEqual(movements[0].values[0], "pan flauta")
+
+    async def test_large_receipt_and_reserved_keyword_product_save_cleanly(self):
+        bot._pending_receipts.clear()
+        # 55 ítems + un producto llamado "gasto" -> se divide en 2 borradores <= 50 ítems.
+        ocr_lines = ["10/12/2026", "GASTO 100.00"] + [f"PRODUCTO NUM {i} 10.00" for i in range(1, 55)]
+        photo_msg = SimpleNamespace(
+            text=None,
+            caption="",
+            photo=[SimpleNamespace(file_id="large_id", file_size=1024)],
+            document=None,
+            message_id=90,
+            reply_text=AsyncMock(),
+            reply_to_message=None,
+        )
+        update = SimpleNamespace(
+            effective_message=photo_msg,
+            effective_chat=SimpleNamespace(id=123, type="private"),
+            effective_user=SimpleNamespace(id=123),
+        )
+        store = Mock()
+        store.infer_expense_types.return_value = ["Otros"] * 55
+        store.save.return_value = True
+        store.expense_balances.return_value = []
+        config = SimpleNamespace(
+            allowed_users=frozenset({123}),
+            timezone=ZoneInfo("UTC"),
+            spreadsheet_name="2026",
+            telegram_token="123:fake",
+        )
+        context = SimpleNamespace(
+            bot=None,
+            application=SimpleNamespace(bot_data={
+                "config": config, "store": store, "write_lock": asyncio.Lock(),
+            }),
+        )
+        with (
+            patch.object(bot, "_download_telegram_file", new=AsyncMock(return_value=b"jpg")),
+            patch.object(bot, "extract_text_from_image", return_value="\n".join(ocr_lines)),
+        ):
+            await handle_receipt_photo(update, context)
+
+        sent_chunks = [call.args[0] for call in photo_msg.reply_text.call_args_list]
+        self.assertEqual(len(sent_chunks), 2)
+        self.assertTrue(sent_chunks[0].startswith("Ticket detectado (borrador): #90 (1/2)"))
+        self.assertTrue(sent_chunks[1].startswith("Ticket detectado (borrador): #90 (2/2)"))
+        self.assertIn("gasto | gasto | Otros | 1 | 100 | Itaú | 10/12/2026", sent_chunks[0])
+        for chunk in sent_chunks:
+            self.assertLessEqual(len(chunk), 3500)
+
+        # Confirmar con "ok" guarda ambos lotes con claves separadas.
+        ok_update, ok_context, _ = self.setup_context("ok")
+        ok_context.application.bot_data["store"] = store
+        await register(ok_update, ok_context)
+        self.assertEqual(store.save.call_count, 2)
+        self.assertEqual(store.save.call_args_list[0].args[1], "123:draft:90-p1")
+        self.assertEqual(store.save.call_args_list[1].args[1], "123:draft:90-p2")
+        self.assertEqual(store.save.call_args_list[0].args[0][0].values[0], "gasto")
+        self.assertNotIn(123, bot._pending_receipts)
+
+    async def test_handle_receipt_photo_error_paths_and_image_document(self):
+        config = SimpleNamespace(
+            allowed_users=frozenset({123}),
+            timezone=ZoneInfo("UTC"),
+            spreadsheet_name="2026",
+            telegram_token="123:fake",
+            ocr_lang="spa",
+            tesseract_cmd="/usr/bin/tesseract",
+        )
+
+        def make_update(*, photo=None, document=None, caption=None, message_id=101):
+            msg = SimpleNamespace(
+                text=None,
+                caption=caption,
+                photo=photo,
+                document=document,
+                message_id=message_id,
+                reply_text=AsyncMock(),
+                reply_to_message=None,
+            )
+            store = Mock()
+            store.resolve_account.return_value = "Itaú"
+            store.infer_expense_types.return_value = ["Comida"]
+            ctx = SimpleNamespace(
+                bot=None,
+                application=SimpleNamespace(bot_data={
+                    "config": config, "store": store, "write_lock": asyncio.Lock(),
+                }),
+            )
+            upd = SimpleNamespace(
+                effective_message=msg,
+                effective_chat=SimpleNamespace(id=123, type="private"),
+                effective_user=SimpleNamespace(id=123),
+            )
+            return upd, ctx, store, msg
+
+        # 1. Documento > 15 MB rechazado antes de descargar.
+        upd, ctx, _, msg = make_update(
+            document=SimpleNamespace(file_id="d1", mime_type="image/jpeg", file_size=20 * 1024 * 1024),
+        )
+        with patch.object(bot, "_download_telegram_file", new=AsyncMock()) as dl:
+            await handle_receipt_photo(upd, ctx)
+        dl.assert_not_awaited()
+        self.assertIn("15 MB", msg.reply_text.call_args.args[0])
+
+        # 2. Bytes descargados > 15 MB (cuando file_size venía None) rechazado tras descarga.
+        upd, ctx, _, msg = make_update(
+            document=SimpleNamespace(file_id="d2", mime_type="image/jpeg", file_size=None),
+        )
+        with patch.object(
+            bot,
+            "_download_telegram_file",
+            new=AsyncMock(return_value=b"x" * (bot.MAX_RECEIPT_IMAGE_BYTES + 1)),
+        ):
+            await handle_receipt_photo(upd, ctx)
+        self.assertIn("15 MB", msg.reply_text.call_args.args[0])
+
+        # 3. Cuenta inválida en caption rechazada antes de descargar.
+        upd, ctx, store, msg = make_update(
+            photo=[SimpleNamespace(file_id="p1", file_size=100)],
+            caption="invalida",
+        )
+        store.resolve_account.side_effect = InputError("Origen inválido: 'invalida'.")
+        with patch.object(bot, "_download_telegram_file", new=AsyncMock()) as dl:
+            await handle_receipt_photo(upd, ctx)
+        dl.assert_not_awaited()
+        self.assertIn("Origen inválido", msg.reply_text.call_args.args[0])
+
+        # 4. OcrError mostrado al usuario.
+        upd, ctx, _, msg = make_update(photo=[SimpleNamespace(file_id="p2", file_size=100)])
+        with (
+            patch.object(bot, "_download_telegram_file", new=AsyncMock(return_value=b"img")),
+            patch.object(bot, "extract_text_from_image", side_effect=OcrError("Falta Tesseract")),
+        ):
+            await handle_receipt_photo(upd, ctx)
+        self.assertEqual(msg.reply_text.call_args.args[0], "Falta Tesseract")
+
+        # 5. Ticket sin ítems detectados.
+        upd, ctx, _, msg = make_update(photo=[SimpleNamespace(file_id="p3", file_size=100)])
+        with (
+            patch.object(bot, "_download_telegram_file", new=AsyncMock(return_value=b"img")),
+            patch.object(bot, "extract_text_from_image", return_value="TOTAL $ 0.00"),
+        ):
+            await handle_receipt_photo(upd, ctx)
+        self.assertIn("No pude detectar productos", msg.reply_text.call_args.args[0])
+
+        # 6. Imagen enviada como document image/jpeg + fallback si infer_expense_types falla.
+        upd, ctx, store, msg = make_update(
+            document=SimpleNamespace(file_id="d3", mime_type="image/jpeg", file_size=5000),
+            message_id=106,
+        )
+        store.infer_expense_types.side_effect = RuntimeError("Sheets timeout")
+        with (
+            patch.object(bot, "_download_telegram_file", new=AsyncMock(return_value=b"img")),
+            patch.object(bot, "extract_text_from_image", return_value="10/12/2026\nPAN FLAUTA 85.00") as ocr_mock,
+            self.assertLogs("bot", level="WARNING"),
+        ):
+            await handle_receipt_photo(upd, ctx)
+        ocr_mock.assert_called_once_with(b"img", lang="spa", tesseract_cmd="/usr/bin/tesseract")
+        reply = msg.reply_text.call_args.args[0]
+        self.assertIn("pan flauta | Otros | 1 | 85 | Itaú | 10/12/2026", reply)
 
 
 if __name__ == "__main__":

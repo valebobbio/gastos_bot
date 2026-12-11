@@ -106,23 +106,14 @@ def _default_other_type(allowed_types: list[str] | None, fallback: str = "Otros"
     return fallback
 
 
-def infer_expense_type(
-    product: str,
+def _index_expense_history(
     history: list[tuple[str, str]],
     *,
     allowed_types: list[str] | None = None,
-    default_type: str = "Otros",
-) -> str:
-    """Infiere el Tipo más probable buscando coincidencias en el historial de Egresos."""
-    fallback = _default_other_type(allowed_types, default_type)
-    q_tokens = _product_tokens(product)
-    if not q_tokens or not history:
-        return fallback
-    q_clean = " ".join(q_tokens)
+) -> tuple[dict[str, Counter[str]], Counter[tuple[str, tuple[str, ...], str]]]:
     allowed_by_norm = {_normalize_text(opt): opt for opt in allowed_types} if allowed_types else None
-
+    exact_by_clean: dict[str, Counter[str]] = {}
     grouped: Counter[tuple[str, tuple[str, ...], str]] = Counter()
-    exact_counts: Counter[str] = Counter()
     for hist_product, hist_type in history:
         raw_type = hist_type.strip()
         if not raw_type:
@@ -139,10 +130,22 @@ def infer_expense_type(
         h_clean = " ".join(h_tokens)
         if h_clean == "ajuste":
             continue
-        if h_clean == q_clean:
-            exact_counts[canonical] += 1
+        exact_by_clean.setdefault(h_clean, Counter())[canonical] += 1
         grouped[(h_clean, tuple(h_tokens), canonical)] += 1
+    return exact_by_clean, grouped
 
+
+def _infer_expense_type_indexed(
+    product: str,
+    exact_by_clean: dict[str, Counter[str]],
+    grouped: Counter[tuple[str, tuple[str, ...], str]],
+    fallback: str,
+) -> str:
+    q_tokens = _product_tokens(product)
+    if not q_tokens or not grouped:
+        return fallback
+    q_clean = " ".join(q_tokens)
+    exact_counts = exact_by_clean.get(q_clean)
     if exact_counts:
         return exact_counts.most_common(1)[0][0]
 
@@ -164,6 +167,21 @@ def infer_expense_type(
     if scores:
         return max(scores.items(), key=lambda item: item[1])[0]
     return fallback
+
+
+def infer_expense_type(
+    product: str,
+    history: list[tuple[str, str]],
+    *,
+    allowed_types: list[str] | None = None,
+    default_type: str = "Otros",
+) -> str:
+    """Infiere el Tipo más probable buscando coincidencias en el historial de Egresos."""
+    fallback = _default_other_type(allowed_types, default_type)
+    if not history or not _product_tokens(product):
+        return fallback
+    exact_by_clean, grouped = _index_expense_history(history, allowed_types=allowed_types)
+    return _infer_expense_type_indexed(product, exact_by_clean, grouped, fallback)
 
 
 def resolve_origin(
@@ -769,7 +787,14 @@ class SheetsStore:
             return []
         allowed, _ = self._get_dropdown("Egresos", "B2")
         history = self.expense_product_history()
-        return [infer_expense_type(product, history, allowed_types=allowed) for product in products]
+        fallback = _default_other_type(allowed)
+        if not history:
+            return [fallback] * len(products)
+        exact_by_clean, grouped = _index_expense_history(history, allowed_types=allowed)
+        return [
+            _infer_expense_type_indexed(product, exact_by_clean, grouped, fallback)
+            for product in products
+        ]
 
     def last_rows(self, sheet_name: str, count: int) -> list[tuple[int, list[str]]]:
         """Devuelve las últimas `count` filas con valor de `sheet_name` en formato de edición."""

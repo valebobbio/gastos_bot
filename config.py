@@ -22,6 +22,8 @@ class Config:
     timezone: ZoneInfo
     webhook_url: str = ""
     webhook_secret: str = ""
+    tesseract_cmd: str = ""
+    ocr_lang: str = ""
 
     @classmethod
     def load(cls) -> "Config":
@@ -61,4 +63,6 @@ class Config:
             timezone,
             os.getenv("TELEGRAM_WEBHOOK_URL", "").strip(),
             os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip(),
+            os.getenv("TESSERACT_CMD", "").strip(),
+            os.getenv("OCR_LANG", "").strip(),
         )

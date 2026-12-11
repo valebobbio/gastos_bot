@@ -23,13 +23,14 @@ from config import Config
 from messages import (
     DEFAULT_ACCOUNT,
     HELP_TEXT,
-    RECEIPT_DRAFT_HEADER,
+    MAX_MOVEMENTS_PER_MESSAGE,
     AdjustmentQuery,
     InputError,
     ShowQuery,
     SummaryQuery,
-    extract_receipt_draft,
+    extract_receipt_draft_info,
     extract_show_sheet,
+    format_receipt_draft_header,
     format_show_header,
     parse_adjustment_query,
     parse_message,
@@ -56,10 +57,13 @@ logger = logging.getLogger(__name__)
 ROW_EDIT_PREFIX = re.compile(r"^\d+\s*-")
 TELEGRAM_RETRY_DELAYS = (0.5, 1.0, 2.0)
 MAX_RECEIPT_IMAGE_BYTES = 15 * 1024 * 1024
+IMAGE_TOO_LARGE_MSG = "La imagen es demasiado grande (máximo 15 MB). Enviala como foto normal."
+DRAFT_CHUNK_CHAR_LIMIT = 3500
+MOVEMENT_KIND_KEYWORDS = frozenset({"gasto", "egreso", "ingreso", "deuda"})
 CONFIRM_WORDS = frozenset({"ok", "si", "sí", "confirmar", "guardar"})
 CANCEL_WORDS = frozenset({"no", "cancelar", "descartar"})
 _last_shown_sheet: dict[int, str] = {}
-_pending_receipts: dict[int, str] = {}
+_pending_receipts: dict[int, list[tuple[str, str | None]]] = {}
 _inline_replies: ContextVar[list[str] | None] = ContextVar("_inline_replies", default=None)
 
 
@@ -402,48 +406,97 @@ async def _handle_row_edits(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
 async def _download_telegram_file(file_id: str, config: Config, bot=None) -> bytes:
     """Descarga los bytes de un archivo de Telegram (polling o webhook)."""
+    async def _fetch(active_bot) -> bytes:
+        tg_file = await active_bot.get_file(file_id)
+        if (getattr(tg_file, "file_size", None) or 0) > MAX_RECEIPT_IMAGE_BYTES:
+            raise InputError(IMAGE_TOO_LARGE_MSG)
+        data = bytes(await tg_file.download_as_bytearray())
+        if len(data) > MAX_RECEIPT_IMAGE_BYTES:
+            raise InputError(IMAGE_TOO_LARGE_MSG)
+        return data
+
     if bot is not None:
-        tg_file = await bot.get_file(file_id)
-        return bytes(await tg_file.download_as_bytearray())
+        return await _fetch(bot)
     request = RetryingHTTPXRequest(connection_pool_size=4, connect_timeout=10.0, read_timeout=20.0)
     async with Bot(token=config.telegram_token, request=request) as tmp_bot:
-        tg_file = await tmp_bot.get_file(file_id)
-        return bytes(await tg_file.download_as_bytearray())
+        return await _fetch(tmp_bot)
 
 
-def _format_receipt_draft(
+def _format_receipt_draft_line(item, category: str, account: str, when_str: str) -> str:
+    head = item.product.lower().lstrip("/").split("@", 1)[0]
+    prefix = "gasto | " if head in MOVEMENT_KIND_KEYWORDS else ""
+    return (
+        f"{prefix}{item.product} | {category} | {format_receipt_number(item.quantity)} | "
+        f"{format_receipt_number(item.unit_price, is_price=True)} | {account} | {when_str}"
+    )
+
+
+def _format_receipt_drafts(
     parsed: ParsedReceipt,
     categories: list[str],
     account: str,
     fallback_date: date,
-) -> tuple[str, str]:
+    *,
+    draft_id: str = "",
+) -> list[tuple[str, str | None, str]]:
+    """Divide los ítems en uno o más borradores (<=50 ítems y <=3500 chars cada uno).
+
+    Devuelve lista de (draft_text, chunk_draft_id, reply_message).
+    """
     when = parsed.receipt_date or fallback_date
     when_str = when.strftime("%d/%m/%Y")
     lines = [
-        (
-            f"{item.product} | {category} | {format_receipt_number(item.quantity)} | "
-            f"{format_receipt_number(item.unit_price, is_price=True)} | {account} | {when_str}"
-        )
+        _format_receipt_draft_line(item, category, account, when_str)
         for item, category in zip(parsed.items, categories)
     ]
-    draft_text = "\n".join(lines)
     footer = (
         'Respondé "ok" (o "si") para guardar, "cancelar" para descartar, '
         "o enviá el borrador corregido directamente."
     )
-    return draft_text, f"{RECEIPT_DRAFT_HEADER}\n{draft_text}\n\n{footer}"
+    reserved_header = format_receipt_draft_header(draft_id, part=99, total_parts=99)
+    max_body = DRAFT_CHUNK_CHAR_LIMIT - len(reserved_header) - len(footer) - 3
+
+    batches: list[list[str]] = []
+    current: list[str] = []
+    current_len = 0
+    for line in lines:
+        added_len = len(line) + (1 if current else 0)
+        if current and (len(current) >= MAX_MOVEMENTS_PER_MESSAGE or current_len + added_len > max_body):
+            batches.append(current)
+            current = [line]
+            current_len = len(line)
+        else:
+            current.append(line)
+            current_len += added_len
+    if current:
+        batches.append(current)
+
+    total_parts = len(batches)
+    result: list[tuple[str, str | None, str]] = []
+    for part, batch_lines in enumerate(batches, 1):
+        header = format_receipt_draft_header(draft_id, part=part, total_parts=total_parts)
+        draft_text = "\n".join(batch_lines)
+        chunk_id = (
+            f"{draft_id}-p{part}" if (draft_id and total_parts > 1)
+            else (draft_id or None)
+        )
+        result.append((draft_text, chunk_id, f"{header}\n{draft_text}\n\n{footer}"))
+    return result
 
 
 def _extract_image_file_id(message) -> tuple[str | None, str | None]:
     """Devuelve (file_id, error_msg) si el mensaje trae una foto o imagen adjunta."""
     photos = getattr(message, "photo", None)
     if photos:
+        photo_size = getattr(photos[-1], "file_size", None) or 0
+        if photo_size > MAX_RECEIPT_IMAGE_BYTES:
+            return None, IMAGE_TOO_LARGE_MSG
         return photos[-1].file_id, None
     document = getattr(message, "document", None)
     if document and (getattr(document, "mime_type", None) or "").startswith("image/"):
         file_size = getattr(document, "file_size", None) or 0
         if file_size > MAX_RECEIPT_IMAGE_BYTES:
-            return None, "La imagen es demasiado grande (máximo 15 MB). Enviala como foto normal."
+            return None, IMAGE_TOO_LARGE_MSG
         return document.file_id, None
     return None, None
 
@@ -480,13 +533,25 @@ async def handle_receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYP
 
     try:
         image_bytes = await _download_telegram_file(file_id, config, getattr(context, "bot", None))
+    except InputError as exc:
+        await send_text(update, str(exc))
+        return
     except Exception as exc:  # noqa: BLE001
         logger.error("Error al descargar foto desde Telegram (%s)", type(exc).__name__)
         await send_text(update, "No pude descargar la foto desde Telegram. Probá reenviarla en unos segundos.")
         return
 
+    if len(image_bytes) > MAX_RECEIPT_IMAGE_BYTES:
+        await send_text(update, IMAGE_TOO_LARGE_MSG)
+        return
+
     try:
-        raw_text = await asyncio.to_thread(extract_text_from_image, image_bytes)
+        raw_text = await asyncio.to_thread(
+            extract_text_from_image,
+            image_bytes,
+            lang=getattr(config, "ocr_lang", ""),
+            tesseract_cmd=getattr(config, "tesseract_cmd", ""),
+        )
     except OcrError as exc:
         await send_text(update, str(exc))
         return
@@ -513,13 +578,53 @@ async def handle_receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYP
         categories = ["Otros"] * len(parsed.items)
 
     today = datetime.now(config.timezone).date()
-    draft_text, reply = _format_receipt_draft(parsed, categories, account, today)
-    if update.effective_chat is not None:
-        _pending_receipts[update.effective_chat.id] = draft_text
-    await send_text(update, reply)
+    msg_id = getattr(message, "message_id", None)
+    draft_id = str(msg_id) if msg_id is not None else ""
+    drafts = _format_receipt_drafts(parsed, categories, account, today, draft_id=draft_id)
+    chat_id = update.effective_chat.id if update.effective_chat is not None else None
+    if chat_id is not None:
+        _pending_receipts[chat_id] = [
+            (draft_text, f"{chat_id}:draft:{chunk_id}" if chunk_id else None)
+            for draft_text, chunk_id, _ in drafts
+        ]
+    for _, _, reply in drafts:
+        await send_text(update, reply)
 
 
-async def _save_movements_text(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_text: str) -> bool:
+def _get_pending_entries(chat_id: int | None) -> list[tuple[str, str | None]]:
+    if chat_id is None:
+        return []
+    raw = _pending_receipts.get(chat_id)
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return [(raw, None)]
+    return list(raw)
+
+
+def _remove_pending_entry(chat_id: int | None, *, draft_text: str, draft_key: str | None) -> None:
+    if chat_id is None or chat_id not in _pending_receipts:
+        return
+    entries = _get_pending_entries(chat_id)
+    remaining = [
+        (text, key)
+        for text, key in entries
+        if not ((draft_key is not None and key == draft_key) or text == draft_text)
+    ]
+    if remaining:
+        _pending_receipts[chat_id] = remaining
+    else:
+        _pending_receipts.pop(chat_id, None)
+
+
+async def _save_movements_text(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw_text: str,
+    *,
+    idempotency_key: str | None = None,
+    clear_pending: bool = True,
+) -> bool:
     config = context.application.bot_data["config"]
     message = update.effective_message
     try:
@@ -528,7 +633,7 @@ async def _save_movements_text(update: Update, context: ContextTypes.DEFAULT_TYP
         await send_text(update, str(exc))
         return False
     store = context.application.bot_data["store"]
-    key = f"{update.effective_chat.id}:{message.message_id}"
+    key = idempotency_key or f"{update.effective_chat.id}:{message.message_id}"
     original_types = [movement.values[1] for movement in movements if movement.sheet == "Egresos"]
     original_accounts = [
         movement.values[ACCOUNT_COLUMNS[movement.sheet]]
@@ -552,7 +657,7 @@ async def _save_movements_text(update: Update, context: ContextTypes.DEFAULT_TYP
     if not saved:
         await send_text(update, "Este mensaje ya estaba guardado; no se duplicó.")
         return True
-    if update.effective_chat is not None:
+    if clear_pending and update.effective_chat is not None:
         _pending_receipts.pop(update.effective_chat.id, None)
     counts = Counter(movement.sheet for movement in movements)
     details = ", ".join(f"{sheet}: {count}" for sheet, count in counts.items())
@@ -596,19 +701,61 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     normalized_cmd = message.text.strip().lower()
-    reply_draft = extract_receipt_draft(reply_text) if reply_text else None
+    reply_draft_info = extract_receipt_draft_info(reply_text) if reply_text else None
+    reply_draft_key: str | None = None
+    if reply_draft_info is not None and chat_id is not None:
+        _, reply_draft_id = reply_draft_info
+        if reply_draft_id:
+            reply_draft_key = f"{chat_id}:draft:{reply_draft_id}"
+        elif getattr(reply_to, "message_id", None) is not None:
+            reply_draft_key = f"{chat_id}:draft:msg:{reply_to.message_id}"
+
     if normalized_cmd in CONFIRM_WORDS:
-        pending = reply_draft or (_pending_receipts.get(chat_id) if chat_id is not None else None)
-        if pending is not None:
-            await _save_movements_text(update, context, pending)
+        if reply_draft_info is not None:
+            reply_draft_text, _ = reply_draft_info
+            saved = await _save_movements_text(
+                update,
+                context,
+                reply_draft_text,
+                idempotency_key=reply_draft_key,
+                clear_pending=False,
+            )
+            if saved:
+                _remove_pending_entry(chat_id, draft_text=reply_draft_text, draft_key=reply_draft_key)
             return
+        pending_entries = _get_pending_entries(chat_id)
+        if pending_entries:
+            for batch_text, batch_key in pending_entries:
+                saved = await _save_movements_text(
+                    update,
+                    context,
+                    batch_text,
+                    idempotency_key=batch_key,
+                    clear_pending=False,
+                )
+                if not saved:
+                    break
+                _remove_pending_entry(chat_id, draft_text=batch_text, draft_key=batch_key)
+            return
+        await send_text(
+            update,
+            "No hay ningún borrador de ticket pendiente (o el servidor se reinició). "
+            'Si querés guardar un borrador anterior, respondé directamente a ese mensaje con "ok".',
+        )
+        return
+
     if normalized_cmd in CANCEL_WORDS:
-        has_pending = reply_draft is not None or (chat_id is not None and chat_id in _pending_receipts)
-        if has_pending:
+        if reply_draft_info is not None:
+            _remove_pending_entry(chat_id, draft_text=reply_draft_info[0], draft_key=reply_draft_key)
+            await send_text(update, "Borrador de ticket descartado.")
+            return
+        if _get_pending_entries(chat_id):
             if chat_id is not None:
                 _pending_receipts.pop(chat_id, None)
             await send_text(update, "Borrador de ticket descartado.")
             return
+        await send_text(update, "No hay ningún borrador de ticket pendiente para descartar.")
+        return
 
     try:
         summary_query = parse_summary_query(message.text)
@@ -626,7 +773,9 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if show_query is not None:
         await _handle_show(update, context, show_query)
         return
-    await _save_movements_text(update, context, message.text)
+    pasted_draft = extract_receipt_draft_info(message.text)
+    raw_movements_text = pasted_draft[0] if pasted_draft is not None else message.text
+    await _save_movements_text(update, context, raw_movements_text)
 
 
 async def unsupported(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
